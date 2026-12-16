@@ -184,7 +184,7 @@ cp .env.example .env
 docker compose --env-file .env -f deploy/docker-compose.yml up -d
 ```
 
-> 容器内以非 root 用户（UID `10001`）运行；Linux 宿主机挂载本地目录时，建议先执行 `mkdir -p relay-data && chown -R 10001:10001 relay-data`。
+> 容器启动时会自动修正挂载目录权限并降权到非 root 用户运行（默认 `PUID=10001` / `PGID=10001`，可在 `.env` 中按宿主机用户修改），无需手动 `chown`。
 
 ### 方式四：从源码编译或 `go install`
 

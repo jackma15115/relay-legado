@@ -23,20 +23,24 @@ LABEL org.opencontainers.image.title="relay-legado" \
       org.opencontainers.image.source="https://github.com/jackma15115/relay-legado" \
       org.opencontainers.image.url="https://github.com/jackma15115/relay-legado"
 
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk add --no-cache ca-certificates tzdata su-exec \
  && adduser -D -H -u 10001 relay \
  && mkdir -p /data \
  && chown -R relay:relay /data
 
 COPY --from=builder /out/relay-legado /usr/local/bin/relay-legado
+COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
+ && chmod +x /usr/local/bin/docker-entrypoint.sh
 
-USER relay
 WORKDIR /data
 
 ENV LISTEN_ADDR=":8787" \
-    RELAY_DATA_DIR="/data"
+    RELAY_DATA_DIR="/data" \
+    PUID="10001" \
+    PGID="10001"
 
 EXPOSE 8787
 VOLUME ["/data"]
 
-ENTRYPOINT ["/usr/local/bin/relay-legado"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
