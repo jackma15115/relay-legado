@@ -81,7 +81,8 @@ relay-legado/
 │   └── e2e_test.go              # 全链路黑盒集成与安全测试套件
 ├── deploy/
 │   ├── Dockerfile               # BuildKit 跨架构零 CGO 静态镜像（linux/amd64、linux/arm64）
-│   └── docker-compose.yml       # 开箱即用的 Docker Compose 编排文件
+│   └── docker-entrypoint.sh     # 启动时自动修正 /data 权限并降权运行
+├── docker-compose.yml           # 开箱即用的 Docker Compose 编排文件
 ├── Makefile                     # 本地构建、交叉编译、测试、检查与镜像快捷命令
 ├── .env.example                 # 全量环境变量模板与注释
 ├── go.mod
@@ -165,11 +166,11 @@ docker run -d --name relay-legado \
 
 ### 方式三：Docker Compose 部署
 
-无需克隆源码，在任意目录拉取编排文件与环境变量模板即可启动（端口、绑定地址、数据目录、镜像标签与全部应用参数均走 `.env`）：
+无需克隆源码，在任意目录拉取编排文件与环境变量模板即可启动（端口、绑定地址、数据目录、镜像标签与全部应用参数均走 `.env`，数据默认持久化在当前目录的 `./relay-data`）：
 
 ```bash
 mkdir -p relay-legado && cd relay-legado
-curl -fSLO https://raw.githubusercontent.com/jackma15115/relay-legado/main/deploy/docker-compose.yml
+curl -fSLO https://raw.githubusercontent.com/jackma15115/relay-legado/main/docker-compose.yml
 curl -fSLO https://raw.githubusercontent.com/jackma15115/relay-legado/main/.env.example
 cp .env.example .env
 # 编辑 .env（设置 RELAY_ADMIN_TOKEN、RELAY_PORT、RELAY_BIND_HOST、RELAY_PUBLIC_URL 等）
@@ -177,12 +178,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-若在已克隆的源码根目录运行，显式指定 `--env-file .env`：
-
-```bash
-cp .env.example .env
-docker compose --env-file .env -f deploy/docker-compose.yml up -d
-```
+若已克隆源码仓库，直接在仓库根目录 `cp .env.example .env && docker compose up -d` 即可。
 
 > 容器启动时会自动修正挂载目录权限并降权到非 root 用户运行（默认 `PUID=10001` / `PGID=10001`，可在 `.env` 中按宿主机用户修改），无需手动 `chown`。
 

@@ -3,15 +3,13 @@ services:
     image: ${RELAY_IMAGE:-ghcr.io/jackma15115/relay-legado}:${RELAY_IMAGE_TAG:-latest}
     # 如需本地从源码构建，可取消下方 build 注释：
     # build:
-    #   context: ..
+    #   context: .
     #   dockerfile: deploy/Dockerfile
     container_name: ${RELAY_CONTAINER_NAME:-relay-legado}
     restart: unless-stopped
     ports:
       - "${RELAY_BIND_HOST:-0.0.0.0}:${RELAY_PORT:-8787}:${RELAY_CONTAINER_PORT:-8787}"
     env_file:
-      - path: ../.env
-        required: false
       - path: .env
         required: false
     environment:
