@@ -165,14 +165,26 @@ docker run -d --name relay-legado \
 
 ### 方式三：Docker Compose 部署
 
-```bash
-git clone https://github.com/jackma15115/relay-legado.git
-cd relay-legado
-cp .env.example .env
-# 编辑 .env，至少设置 RELAY_ADMIN_TOKEN、RELAY_PUBLIC_URL 与 RELAY_CORS_ORIGINS
+无需克隆源码，在任意目录拉取编排文件与环境变量模板即可启动（端口、绑定地址、数据目录、镜像标签与全部应用参数均走 `.env`）：
 
-docker compose -f deploy/docker-compose.yml up -d
+```bash
+mkdir -p relay-legado && cd relay-legado
+curl -fSLO https://raw.githubusercontent.com/jackma15115/relay-legado/main/deploy/docker-compose.yml
+curl -fSLO https://raw.githubusercontent.com/jackma15115/relay-legado/main/.env.example
+cp .env.example .env
+# 编辑 .env（设置 RELAY_ADMIN_TOKEN、RELAY_PORT、RELAY_BIND_HOST、RELAY_PUBLIC_URL 等）
+
+docker compose up -d
 ```
+
+若在已克隆的源码根目录运行，显式指定 `--env-file .env`：
+
+```bash
+cp .env.example .env
+docker compose --env-file .env -f deploy/docker-compose.yml up -d
+```
+
+> 容器内以非 root 用户（UID `10001`）运行；Linux 宿主机挂载本地目录时，建议先执行 `mkdir -p relay-data && chown -R 10001:10001 relay-data`。
 
 ### 方式四：从源码编译或 `go install`
 

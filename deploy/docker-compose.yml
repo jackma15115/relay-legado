@@ -1,30 +1,32 @@
 services:
   relay-legado:
-    image: ghcr.io/jackma15115/relay-legado:latest
+    image: ${RELAY_IMAGE:-ghcr.io/jackma15115/relay-legado}:${RELAY_IMAGE_TAG:-latest}
     # 如需本地从源码构建，可取消下方 build 注释：
     # build:
     #   context: ..
     #   dockerfile: deploy/Dockerfile
-    container_name: relay-legado
+    container_name: ${RELAY_CONTAINER_NAME:-relay-legado}
     restart: unless-stopped
     ports:
-      - "8787:8787"
+      - "${RELAY_BIND_HOST:-0.0.0.0}:${RELAY_PORT:-8787}:${RELAY_CONTAINER_PORT:-8787}"
+    env_file:
+      - path: ../.env
+        required: false
+      - path: .env
+        required: false
     environment:
-      LISTEN_ADDR: ":8787"
-      RELAY_DATA_DIR: "/data"
-      # 启动前请务必修改为强随机口令
-      RELAY_ADMIN_TOKEN: "${RELAY_ADMIN_TOKEN:-example_change_me_admin_token}"
-      # 若部署在反向代理后，填写对外访问地址（如 https://relay.example.com）
-      RELAY_PUBLIC_URL: "${RELAY_PUBLIC_URL:-}"
-      # 允许跨站访问 /api/v1/* 的前端源（支持通配符与 /regex/）
-      RELAY_CORS_ORIGINS: "${RELAY_CORS_ORIGINS:-}"
-      # 如需对下游阅读器启用访问鉴权，设为 true 并配置口令
-      RELAY_CLIENT_AUTH_REQUIRED: "${RELAY_CLIENT_AUTH_REQUIRED:-false}"
-      RELAY_CLIENT_API_KEY: "${RELAY_CLIENT_API_KEY:-}"
+      - TZ=${TZ:-Asia/Shanghai}
+      - LISTEN_ADDR=:${RELAY_CONTAINER_PORT:-8787}
+      - RELAY_DATA_DIR=/data
+      - RELAY_ADMIN_TOKEN
+      - RELAY_PUBLIC_URL
+      - RELAY_CORS_ORIGINS
+      - RELAY_CLIENT_AUTH_REQUIRED
+      - RELAY_CLIENT_API_KEY
     volumes:
-      - ../relay-data:/data
+      - "${RELAY_DATA_VOLUME:-./relay-data}:/data"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/healthz"]
+      test: ["CMD-SHELL", "wget -qO- \"http://127.0.0.1:${RELAY_CONTAINER_PORT:-8787}/healthz\" >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
