@@ -565,7 +565,13 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 		if key == "" {
 			key = "凡人"
 		}
-		res, err := runner.RunTask(r.Context(), h.runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[legado.DebugOutcome], error) {
+		debugTimeout := h.cfg.ExecTimeout * 2
+		if debugTimeout < 90*time.Second {
+			debugTimeout = 90 * time.Second
+		}
+		res, err := runner.RunTaskWithOptions(r.Context(), h.runner, managed, runner.TaskOptions{
+			ContextTimeout: debugTimeout,
+		}, func(session *legado.JSSession) (*legado.ExecutionResult[legado.DebugOutcome], error) {
 			return legado.ExecDebugSource(session, key), nil
 		})
 		if err != nil {

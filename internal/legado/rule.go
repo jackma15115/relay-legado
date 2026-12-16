@@ -22,6 +22,7 @@ type RuleContext struct {
 	Book           *BookContext
 	Chapter        *SourceChapter
 	NextChapterURL string
+	LastErr        error
 }
 
 func NewRuleContext(session *JSSession, content any, baseURL string, book *BookContext, chapter *SourceChapter) *RuleContext {
@@ -214,6 +215,8 @@ func (r *RuleContext) evalRuleChain(rule string, asList bool) any {
 			}
 			val, err := r.Session.EvalWithRule(step.code, bindings, r)
 			if err != nil {
+				r.LastErr = err
+				r.Session.LastJSErr = err
 				r.Session.Log("JS 规则执行出错: " + err.Error())
 				return nil
 			}

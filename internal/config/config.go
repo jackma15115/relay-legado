@@ -386,11 +386,11 @@ func Load(opts *Options) *Config {
 		publicURL = strings.TrimRight(opts.PublicURL, "/")
 	}
 
-	execTimeout := time.Duration(maxInt64(3000, envInt("RELAY_EXEC_TIMEOUT_MS", 30000))) * time.Millisecond
+	execTimeout := time.Duration(maxInt64(3000, envInt("RELAY_EXEC_TIMEOUT_MS", 45000))) * time.Millisecond
 	if opts != nil && opts.ExecTimeout > 0 {
 		execTimeout = opts.ExecTimeout
 	}
-	httpTimeout := time.Duration(maxInt64(2000, envInt("RELAY_HTTP_TIMEOUT_MS", 20000))) * time.Millisecond
+	httpTimeout := time.Duration(maxInt64(2000, envInt("RELAY_HTTP_TIMEOUT_MS", 25000))) * time.Millisecond
 	if opts != nil && opts.HTTPTimeout > 0 {
 		httpTimeout = opts.HTTPTimeout
 	}

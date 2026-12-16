@@ -43,6 +43,8 @@ type JSSession struct {
 	Logs           []DebugLogEntry
 	Toasts         []string
 	RefreshExplore bool
+	FetchErrors    []error
+	LastJSErr      error
 	vars           map[string]string
 	tickCounters   map[string]int
 	inHeaderEval   bool
@@ -102,6 +104,35 @@ func (s *JSSession) AddToast(msg string) {
 	s.Toasts = append(s.Toasts, msg)
 	s.mu.Unlock()
 	s.Log("[toast] " + msg)
+}
+
+func (s *JSSession) RecordFetchError(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	s.FetchErrors = append(s.FetchErrors, err)
+	s.mu.Unlock()
+}
+
+func (s *JSSession) LastFetchError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.FetchErrors) == 0 {
+		return nil
+	}
+	return s.FetchErrors[len(s.FetchErrors)-1]
+}
+
+func (s *JSSession) interruptActiveIfCancelled() {
+	if ctxErr := s.Ctx.Err(); ctxErr != nil {
+		s.timerMu.Lock()
+		vm := s.activeVM
+		s.timerMu.Unlock()
+		if vm != nil {
+			vm.Interrupt(ctxErr)
+		}
+	}
 }
 
 func (s *JSSession) Log(msg string) { s.LogState(1, msg) }
@@ -312,6 +343,9 @@ func (s *JSSession) evalInternal(code string, bindings map[string]any, rc *RuleC
 	if err != nil {
 		var intr *goja.InterruptedError
 		if errors.As(err, &intr) {
+			if errors.Is(s.Ctx.Err(), context.Canceled) {
+				return nil, context.Canceled
+			}
 			return nil, ErrScriptTimeout
 		}
 		return nil, err
@@ -510,8 +544,14 @@ func parseJSHeaderArg(v any) map[string]string {
 }
 
 func (s *JSSession) doScriptHTTP(method, rawURL, body string, hdrArg any) (*StrResponse, error) {
+	if ctxErr := s.Ctx.Err(); ctxErr != nil {
+		s.RecordFetchError(ctxErr)
+		s.interruptActiveIfCancelled()
+		return nil, ctxErr
+	}
 	au, err := NewAnalyzeURL(s, rawURL, s.Source.BookSourceURL, "", 1)
 	if err != nil {
+		s.RecordFetchError(err)
 		return nil, err
 	}
 	if method != "" {
@@ -523,7 +563,13 @@ func (s *JSSession) doScriptHTTP(method, rawURL, body string, hdrArg any) (*StrR
 	for k, v := range parseJSHeaderArg(hdrArg) {
 		au.Headers[k] = v
 	}
-	return au.Fetch()
+	resp, err := au.Fetch()
+	if err != nil {
+		s.RecordFetchError(err)
+		s.interruptActiveIfCancelled()
+		return nil, err
+	}
+	return resp, nil
 }
 
 func randomHex8() string {

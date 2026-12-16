@@ -364,7 +364,9 @@ func (s *Server) getExploreKindsCached(ctx context.Context, managed store.Manage
 		kinds = []legado.ExploreKind{}
 	}
 	ttl := s.Cfg.Snapshot().CacheTTL.ExploreKinds
-	s.Store.ExploreKindsCache.Set(cacheKey, kinds, ttl)
+	if len(kinds) > 0 && !res.HasFetchError {
+		s.Store.ExploreKindsCache.Set(cacheKey, kinds, ttl)
+	}
 	return kinds, nil
 }
 
@@ -396,7 +398,9 @@ func (s *Server) searchOne(ctx context.Context, base string, managed store.Manag
 		return nil, err
 	}
 	ttl := s.Cfg.Snapshot().CacheTTL.Search
-	s.Store.ResponseCache.Set(cacheKey, res.Data, ttl)
+	if len(res.Data) > 0 && !res.HasFetchError {
+		s.Store.ResponseCache.Set(cacheKey, res.Data, ttl)
+	}
 	return s.mapBookItems(base, managed, res.Data), nil
 }
 
@@ -491,7 +495,9 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	s.Store.ResponseCache.Set(cacheKey, res.Data, s.Cfg.Snapshot().CacheTTL.Explore)
+	if len(res.Data) > 0 && !res.HasFetchError {
+		s.Store.ResponseCache.Set(cacheKey, res.Data, s.Cfg.Snapshot().CacheTTL.Explore)
+	}
 	items := s.mapBookItems(base, managed, res.Data)
 	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items})
 }
@@ -540,7 +546,10 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		updated = res.Data
-		s.Store.ResponseCache.Set(cacheKey, updated, s.Cfg.Snapshot().CacheTTL.Book)
+		isPoisonedDataToc := strings.HasPrefix(updated.TocURL, "data:") && strings.Contains(updated.TocURL, ";base64,e30=")
+		if r.Context().Err() == nil && !res.HasFetchError && !isPoisonedDataToc && updated.TocURL != "" {
+			s.Store.ResponseCache.Set(cacheKey, updated, s.Cfg.Snapshot().CacheTTL.Book)
+		}
 	}
 
 	ref = s.Store.Contexts.PutBook(managed.ID, updated)
@@ -580,7 +589,7 @@ func (s *Server) handleToc(w http.ResponseWriter, r *http.Request) {
 	if stored, ok := s.Store.Contexts.GetBook(managed.ID, ref, rawURL); ok {
 		book = stored.Book
 		ref = stored.Ref
-		if rawURL != "" && book.TocURL == "" {
+		if rawURL != "" && (book.TocURL == "" || rawURL != book.BookURL) {
 			book.TocURL = rawURL
 		}
 	} else if rawURL != "" {
@@ -617,7 +626,9 @@ func (s *Server) handleToc(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		chapters = res.Data
-		s.Store.ResponseCache.Set(cacheKey, chapters, s.Cfg.Snapshot().CacheTTL.Toc)
+		if len(chapters) > 0 && !res.HasFetchError {
+			s.Store.ResponseCache.Set(cacheKey, chapters, s.Cfg.Snapshot().CacheTTL.Toc)
+		}
 	}
 
 	base := s.resolveBaseURL(r)
@@ -693,7 +704,9 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		text = res.Data
-		s.Store.ResponseCache.Set(cacheKey, text, s.Cfg.Snapshot().CacheTTL.Content)
+		if strings.TrimSpace(text) != "" && !res.HasFetchError {
+			s.Store.ResponseCache.Set(cacheKey, text, s.Cfg.Snapshot().CacheTTL.Content)
+		}
 	}
 
 	writeAPIJSON(w, http.StatusOK, map[string]any{

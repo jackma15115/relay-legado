@@ -187,8 +187,8 @@ make build
 | `RELAY_DATA_DIR` | `./relay-data` | 持久化数据目录（配置、书源与各源登录态） |
 | `RELAY_PUBLIC_URL` | `""` | 对外根地址（如 `https://relay.example.com`），用于薄书源生成完整 URL；留空则按请求 `Host` 与 `X-Forwarded-Proto` 推断 |
 | `RELAY_ADMIN_TOKEN` | `""` | 管理面板 `/admin` 登录口令（兼容 `RELAY_ADMIN_KEY`）；**未设置时管理面板默认锁定** |
-| `RELAY_EXEC_TIMEOUT_MS` | `30000` | 单次书源任务最大执行超时（ms，含 Goja JS 强制中断） |
-| `RELAY_HTTP_TIMEOUT_MS` | `20000` | 单次上游 HTTP 请求超时（ms） |
+| `RELAY_EXEC_TIMEOUT_MS` | `45000` | 单次书源任务最大执行超时（ms，含 Goja JS 强制中断） |
+| `RELAY_HTTP_TIMEOUT_MS` | `25000` | 单次上游 HTTP 请求超时（ms） |
 | `RELAY_MAX_UPSTREAM_BYTES` | `16777216` | 单次上游响应体最大允许字节数（默认 16 MiB） |
 | `RELAY_ALLOW_PRIVATE_NETS` | `false` | 是否允许出站请求私网/回环 IP（生产环境保持 `false`） |
 | `RELAY_ALLOWED_PRIVATE_HOSTS` | `""` | 允许访问的特定私网主机名/IP 白名单（逗号分隔） |

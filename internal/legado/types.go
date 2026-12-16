@@ -226,6 +226,7 @@ type ExecutionResult[T any] struct {
 	Logs           []DebugLogEntry
 	Toasts         []string
 	RefreshExplore bool
+	HasFetchError  bool
 	Mutations      StateMutations
 }
 

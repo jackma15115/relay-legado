@@ -235,6 +235,7 @@ func Fetch(ctx context.Context, spec Request, policy SSRFPolicy) (*Response, err
 		dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 		transport := &http.Transport{
 			DisableCompression: true,
+			ForceAttemptHTTP2:  true,
 			DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
 				return dialer.DialContext(dctx, network, pinnedAddr)
 			},

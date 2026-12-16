@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -702,5 +703,107 @@ function checkHeadersAndSleep() {
 	logsRaw, _ := json.Marshal(dbgBody["logs"])
 	if !strings.Contains(string(logsRaw), "AES-GCM 正文解密成功！") || strings.Contains(string(logsRaw), "(本章完)") {
 		t.Fatalf("expected decrypted and regex-cleaned content in debug logs, got %s", string(logsRaw))
+	}
+}
+
+func TestAbortedBookFetchAndTransientEmptyTOCDoNotPoisonCache(t *testing.T) {
+	var detailCalls atomic.Int32
+	var tocCalls atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"id": "b1", "title": "抗缓存污染测试书", "author": "测试者"}},
+			})
+		case "/detail":
+			n := detailCalls.Add(1)
+			if n == 1 {
+				time.Sleep(300 * time.Millisecond)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"title": "抗缓存污染测试书", "intro": "正常简介", "id": "b1"},
+			})
+		case "/toc":
+			n := tocCalls.Add(1)
+			if n == 1 {
+				// 首次上游短暂返回空目录，Relay 绝不可缓存该空列表
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"cid": "1", "title": "第一章 恢复正常"},
+					{"cid": "2", "title": "第二章 缓存生效"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	ts, _ := newTestRelayServer(t, t.TempDir(), 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "防缓存污染样本源",
+		"searchUrl":      upstream.URL + "/search?q={{key}}",
+		"ruleSearch": map[string]any{
+			"bookList": "$.items",
+			"name":     "$.title",
+			"author":   "$.author",
+			"bookUrl":  `<js>let u = java.base64Encode(JSON.stringify({id: result.id})); result = 'data:detailsUrl;base64,' + u + ',{"type":"hexmode"}';</js>`,
+		},
+		"ruleBookInfo": map[string]any{
+			"init":   `<js>let p = JSON.parse(java.hexDecodeToString(result)); result = java.ajax(source.getKey() + '/detail?id=' + p.id);</js>` + "\n$.data",
+			"name":   "$.title",
+			"intro":  "$.intro",
+			"tocUrl": `<js>let u = java.base64Encode(JSON.stringify({id: result.id})); result = 'data:catalogUrl;base64,' + u + ',{"type":"hexmode"}';</js>`,
+		},
+		"ruleToc": map[string]any{
+			"chapterList": `<js>let p = JSON.parse(java.hexDecodeToString(result)); result = java.ajax(source.getKey() + '/toc?id=' + p.id);</js>` + "\n$.data",
+			"chapterName": "$.title",
+			"chapterUrl":  "$.cid",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d %v", impResp.StatusCode, impBody)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	_, sBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=test", nil)
+	bookAPIURL := sBody["data"].([]any)[0].(map[string]any)["bookApiUrl"].(string)
+
+	// 1. 模拟前端秒点「立即试读」中止在途 /api/v1/book 请求
+	abortCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	abortReq, _ := http.NewRequestWithContext(abortCtx, http.MethodGet, bookAPIURL, nil)
+	_, _ = http.DefaultClient.Do(abortReq)
+	time.Sleep(80 * time.Millisecond)
+
+	// 2. 紧接着再次请求 /api/v1/book，绝不能命中被污染缓存，必须返回正确的 catalogUrl
+	bResp, bBody := getJSON(t, bookAPIURL, nil)
+	if bResp.StatusCode != http.StatusOK || bBody["ok"] != true {
+		t.Fatalf("expected second /book to succeed cleanly, got %d %v", bResp.StatusCode, bBody)
+	}
+	bData := bBody["data"].(map[string]any)
+	if !strings.Contains(bData["tocUrl"].(string), "data:catalogUrl;base64,") || strings.Contains(bData["tocUrl"].(string), "e30=") {
+		t.Fatalf("book cache was poisoned with bad tocUrl: %q", bData["tocUrl"])
+	}
+
+	// 3. 首次 /api/v1/toc 上游返回空列表，不应缓存；第二次重试必须返回真实 2 章
+	tocAPIURL := bData["tocApiUrl"].(string)
+	tResp1, tBody1 := getJSON(t, tocAPIURL, nil)
+	if tResp1.StatusCode != http.StatusOK || len(tBody1["data"].([]any)) != 0 {
+		t.Fatalf("expected transient empty toc on first attempt, got %d %v", tResp1.StatusCode, tBody1)
+	}
+	tResp2, tBody2 := getJSON(t, tocAPIURL, nil)
+	if tResp2.StatusCode != http.StatusOK || len(tBody2["data"].([]any)) != 2 {
+		t.Fatalf("empty toc was wrongly cached! expected 2 chapters on retry, got %d %v", tResp2.StatusCode, tBody2)
 	}
 }

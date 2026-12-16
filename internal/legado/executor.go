@@ -199,10 +199,21 @@ func ExecSearch(session *JSSession, key string, page int) (*ExecutionResult[[]Se
 	if err != nil {
 		return nil, err
 	}
+	items := parseBookListItems(session, session.Source.RuleSearch, resp.Body, resp.URL)
+	if ctxErr := session.Ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if len(items) == 0 {
+		if ferr := session.LastFetchError(); ferr != nil {
+			return nil, fmt.Errorf("搜索上游请求失败: %w", ferr)
+		}
+	}
 	return &ExecutionResult[[]SearchBook]{
-		Data:      parseBookListItems(session, session.Source.RuleSearch, resp.Body, resp.URL),
-		Logs:      session.Logs,
-		Mutations: session.KV.BuildMutations(session.CookieJar),
+		Data:          items,
+		Logs:          session.Logs,
+		Toasts:        session.Toasts,
+		HasFetchError: session.LastFetchError() != nil,
+		Mutations:     session.KV.BuildMutations(session.CookieJar),
 	}, nil
 }
 
@@ -233,10 +244,21 @@ func ExecExplore(session *JSSession, exploreURL string, page int) (*ExecutionRes
 	if rule == nil || strings.TrimSpace(rule.BookList) == "" {
 		rule = session.Source.RuleSearch
 	}
+	items := parseBookListItems(session, rule, resp.Body, resp.URL)
+	if ctxErr := session.Ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if len(items) == 0 {
+		if ferr := session.LastFetchError(); ferr != nil {
+			return nil, fmt.Errorf("发现上游请求失败: %w", ferr)
+		}
+	}
 	return &ExecutionResult[[]SearchBook]{
-		Data:      parseBookListItems(session, rule, resp.Body, resp.URL),
-		Logs:      session.Logs,
-		Mutations: session.KV.BuildMutations(session.CookieJar),
+		Data:          items,
+		Logs:          session.Logs,
+		Toasts:        session.Toasts,
+		HasFetchError: session.LastFetchError() != nil,
+		Mutations:     session.KV.BuildMutations(session.CookieJar),
 	}, nil
 }
 
@@ -286,7 +308,18 @@ func ExecBookInfo(session *JSSession, book BookContext) (*ExecutionResult[BookCo
 	if rule := session.Source.RuleBookInfo; rule != nil {
 		rc := NewRuleContext(session, resp.Body, resp.URL, &b, nil)
 		if strings.TrimSpace(rule.Init) != "" {
-			if initVal := rc.evalRuleChain(rule.Init, false); initVal != nil {
+			initVal := rc.evalRuleChain(rule.Init, false)
+			if ctxErr := session.Ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if rc.LastErr != nil {
+				return nil, fmt.Errorf("书籍详情初始化失败: %w", rc.LastErr)
+			}
+			if initVal == nil {
+				if ferr := session.LastFetchError(); ferr != nil {
+					return nil, fmt.Errorf("书籍详情上游请求失败: %w", ferr)
+				}
+			} else {
 				rc = rc.CloneWithContent(initVal)
 			}
 		}
@@ -314,14 +347,28 @@ func ExecBookInfo(session *JSSession, book BookContext) (*ExecutionResult[BookCo
 		if s := rc.GetString(rule.TocURL, true); s != "" {
 			b.TocURL = s
 		}
+		if ctxErr := session.Ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if b.TocURL == "" && strings.TrimSpace(rule.TocURL) != "" {
+			if ferr := session.LastFetchError(); ferr != nil {
+				return nil, fmt.Errorf("获取目录地址失败: %w", ferr)
+			}
+		}
 	}
 	if b.TocURL == "" {
-		b.TocURL = resp.URL
+		if strings.HasPrefix(b.BookURL, "data:") {
+			b.TocURL = b.BookURL
+		} else {
+			b.TocURL = resp.URL
+		}
 	}
 	return &ExecutionResult[BookContext]{
-		Data:      b,
-		Logs:      session.Logs,
-		Mutations: session.KV.BuildMutations(session.CookieJar),
+		Data:          b,
+		Logs:          session.Logs,
+		Toasts:        session.Toasts,
+		HasFetchError: session.LastFetchError() != nil,
+		Mutations:     session.KV.BuildMutations(session.CookieJar),
 	}, nil
 }
 
@@ -391,7 +438,19 @@ func ExecChapterList(session *JSSession, book BookContext) (*ExecutionResult[[]S
 		listRule = strings.TrimSpace(listRule[1:])
 	}
 
-	elems := NewRuleContext(session, body, baseURL, &b, nil).GetElements(listRule)
+	listRC := NewRuleContext(session, body, baseURL, &b, nil)
+	elems := listRC.GetElements(listRule)
+	if ctxErr := session.Ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if len(elems) == 0 {
+		if listRC.LastErr != nil {
+			return nil, fmt.Errorf("解析章节目录失败: %w", listRC.LastErr)
+		}
+		if ferr := session.LastFetchError(); ferr != nil {
+			return nil, fmt.Errorf("拉取章节目录失败: %w", ferr)
+		}
+	}
 	chapters := make([]SourceChapter, 0, len(elems))
 	for _, item := range elems {
 		ch := &SourceChapter{
@@ -425,10 +484,20 @@ func ExecChapterList(session *JSSession, book BookContext) (*ExecutionResult[[]S
 	for i := range chapters {
 		chapters[i].Index = i
 	}
+	if ctxErr := session.Ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if len(chapters) == 0 {
+		if ferr := session.LastFetchError(); ferr != nil {
+			return nil, fmt.Errorf("章节目录获取失败: %w", ferr)
+		}
+	}
 	return &ExecutionResult[[]SourceChapter]{
-		Data:      chapters,
-		Logs:      session.Logs,
-		Mutations: session.KV.BuildMutations(session.CookieJar),
+		Data:          chapters,
+		Logs:          session.Logs,
+		Toasts:        session.Toasts,
+		HasFetchError: session.LastFetchError() != nil,
+		Mutations:     session.KV.BuildMutations(session.CookieJar),
 	}, nil
 }
 
@@ -463,6 +532,17 @@ func ExecContent(session *JSSession, book BookContext, chapter SourceChapter, ne
 	rc := NewRuleContext(session, resp.Body, resp.URL, &b, &ch)
 	rc.NextChapterURL = nextChapterURL
 	cleaned := formatHTMLToText(rc.GetString(rule.Content, false))
+	if ctxErr := session.Ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if strings.TrimSpace(cleaned) == "" {
+		if rc.LastErr != nil {
+			return nil, fmt.Errorf("解析章节正文失败: %w", rc.LastErr)
+		}
+		if ferr := session.LastFetchError(); ferr != nil {
+			return nil, fmt.Errorf("拉取章节正文失败: %w", ferr)
+		}
+	}
 	if strings.TrimSpace(rule.ReplaceRegex) != "" {
 		rawRep := strings.TrimSpace(rule.ReplaceRegex)
 		if strings.HasPrefix(rawRep, "##") {
@@ -479,6 +559,7 @@ func ExecContent(session *JSSession, book BookContext, chapter SourceChapter, ne
 		Logs:           session.Logs,
 		Toasts:         session.Toasts,
 		RefreshExplore: session.RefreshExplore,
+		HasFetchError:  session.LastFetchError() != nil,
 		Mutations:      session.KV.BuildMutations(session.CookieJar),
 	}, nil
 }
