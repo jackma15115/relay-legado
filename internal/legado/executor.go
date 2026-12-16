@@ -1,6 +1,7 @@
 package legado
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 func fetchWithLoginCheck(session *JSSession, au *AnalyzeURL) (*StrResponse, error) {
 	checkJS := strings.TrimSpace(session.Source.LoginCheckJS)
 	runCheck := func(res *StrResponse) *StrResponse {
-		if checkJS == "" {
+		if checkJS == "" || session.Ctx.Err() != nil {
 			return res
 		}
 		val, err := session.Eval(checkJS, map[string]any{
@@ -29,7 +30,7 @@ func fetchWithLoginCheck(session *JSSession, au *AnalyzeURL) (*StrResponse, erro
 
 	res, err := au.Fetch()
 	if err != nil {
-		if checkJS == "" {
+		if checkJS == "" || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || session.Ctx.Err() != nil {
 			return nil, err
 		}
 		recovered := runCheck(&StrResponse{URL: au.URL, Code: 500, Body: err.Error(), Headers: map[string]string{}})
@@ -86,10 +87,20 @@ func ExecExploreKinds(session *JSSession) (*ExecutionResult[[]ExploreKind], erro
 			kinds = append(kinds, ExploreKind{Title: title, URL: u})
 		}
 	}
+	if ctxErr := session.Ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if len(kinds) == 0 {
+		if ferr := session.LastFetchError(); ferr != nil {
+			return nil, fmt.Errorf("发现分类上游请求失败: %w", ferr)
+		}
+	}
 	return &ExecutionResult[[]ExploreKind]{
-		Data:      kinds,
-		Logs:      session.Logs,
-		Mutations: session.KV.BuildMutations(session.CookieJar),
+		Data:          kinds,
+		Logs:          session.Logs,
+		Toasts:        session.Toasts,
+		HasFetchError: session.LastFetchError() != nil,
+		Mutations:     session.KV.BuildMutations(session.CookieJar),
 	}, nil
 }
 
@@ -319,9 +330,9 @@ func ExecBookInfo(session *JSSession, book BookContext) (*ExecutionResult[BookCo
 				if ferr := session.LastFetchError(); ferr != nil {
 					return nil, fmt.Errorf("书籍详情上游请求失败: %w", ferr)
 				}
-			} else {
-				rc = rc.CloneWithContent(initVal)
+				return nil, errors.New("书籍详情初始化无有效数据（可能受上游限流或书籍已下架）")
 			}
+			rc = rc.CloneWithContent(initVal)
 		}
 		if s := rc.GetString(rule.Name, false); s != "" {
 			b.Name = s

@@ -547,7 +547,11 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 		}
 		updated = res.Data
 		isPoisonedDataToc := strings.HasPrefix(updated.TocURL, "data:") && strings.Contains(updated.TocURL, ";base64,e30=")
-		if r.Context().Err() == nil && !res.HasFetchError && !isPoisonedDataToc && updated.TocURL != "" {
+		if isPoisonedDataToc {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上游书籍详情返回空数据，请稍后重试"})
+			return
+		}
+		if r.Context().Err() == nil && !res.HasFetchError && updated.TocURL != "" {
 			s.Store.ResponseCache.Set(cacheKey, updated, s.Cfg.Snapshot().CacheTTL.Book)
 		}
 	}
@@ -704,7 +708,11 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		text = res.Data
-		if strings.TrimSpace(text) != "" && !res.HasFetchError {
+		if strings.TrimSpace(text) == "" {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "章节正文为空，请稍后重试"})
+			return
+		}
+		if !res.HasFetchError {
 			s.Store.ResponseCache.Set(cacheKey, text, s.Cfg.Snapshot().CacheTTL.Content)
 		}
 	}
