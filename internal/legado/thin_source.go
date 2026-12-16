@@ -7,9 +7,11 @@ import (
 )
 
 type ThinSourceInput struct {
-	ID      string
-	Source  BookSource
-	Enabled bool
+	ID           string
+	Source       BookSource
+	Enabled      bool
+	DisplayName  string
+	DisplayGroup string
 }
 
 type ThinSourceOptions struct {
@@ -83,9 +85,27 @@ func buildThinBookSource(in ThinSourceInput, opts ThinSourceOptions) BookSource 
 	enabledTrue := true
 	exploreEnabled := exploreURL != ""
 
-	groups := []string{"Relay"}
-	if g := strings.TrimSpace(src.BookSourceGroup); g != "" {
-		groups = append(groups, g)
+	customName := strings.TrimSpace(in.DisplayName)
+	customGroup := strings.TrimSpace(in.DisplayGroup)
+
+	sourceName := "[Relay] " + src.BookSourceName
+	if customName != "" {
+		sourceName = customName
+	}
+
+	var sourceGroup string
+	switch {
+	case customGroup != "":
+		sourceGroup = customGroup
+	case customName != "":
+		// 自定义对外名称时默认不再透传上游原分组，避免间接暴露上游标识
+		sourceGroup = "Relay"
+	default:
+		groups := []string{"Relay"}
+		if g := strings.TrimSpace(src.BookSourceGroup); g != "" {
+			groups = append(groups, g)
+		}
+		sourceGroup = strings.Join(groups, ",")
 	}
 
 	listRule := &BookListRule{
@@ -102,8 +122,8 @@ func buildThinBookSource(in ThinSourceInput, opts ThinSourceOptions) BookSource 
 
 	out := BookSource{
 		BookSourceURL:     base + "/api/v1/s/" + url.PathEscape(id),
-		BookSourceName:    "[Relay] " + src.BookSourceName,
-		BookSourceGroup:   strings.Join(groups, ","),
+		BookSourceName:    sourceName,
+		BookSourceGroup:   sourceGroup,
 		BookSourceType:    src.BookSourceType,
 		BookSourceComment: "由 BookSource Relay 自动生成的零 JS 薄书源（sourceId=" + id + "）。上游脚本、登录会话与限流均在服务端统一托管。",
 		Enabled:           &enabledTrue,

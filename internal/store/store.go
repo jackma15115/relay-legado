@@ -22,10 +22,46 @@ type ManagedSource struct {
 	ID            string            `json:"id"`
 	Source        legado.BookSource `json:"source"`
 	Enabled       bool              `json:"enabled"`
+	DisplayName   *string           `json:"displayName,omitempty"`
+	DisplayGroup  *string           `json:"displayGroup,omitempty"`
 	MinIntervalMS *int64            `json:"minIntervalMs,omitempty"`
 	DeviceID      *string           `json:"deviceId,omitempty"`
 	CreatedAt     int64             `json:"createdAt"`
 	UpdatedAt     int64             `json:"updatedAt"`
+}
+
+func (m ManagedSource) PublicName() string {
+	if m.DisplayName != nil {
+		if t := strings.TrimSpace(*m.DisplayName); t != "" {
+			return t
+		}
+	}
+	return m.Source.BookSourceName
+}
+
+func (m ManagedSource) PublicGroup() string {
+	if m.DisplayGroup != nil {
+		if t := strings.TrimSpace(*m.DisplayGroup); t != "" {
+			return t
+		}
+	}
+	if m.DisplayName != nil && strings.TrimSpace(*m.DisplayName) != "" {
+		return "Relay"
+	}
+	return m.Source.BookSourceGroup
+}
+
+type SourceMetaPatch struct {
+	Enabled           *bool
+	DisplayName       *string
+	ClearDisplayName  bool
+	DisplayGroup      *string
+	ClearDisplayGroup bool
+	MinIntervalMS     *int64
+	ClearInterval     bool
+	DeviceID          *string
+	ClearDevice       bool
+	RawSource         *legado.BookSource
 }
 
 type SourceStateSnapshot struct {
@@ -603,35 +639,55 @@ func (s *Store) UpsertSources(incoming []legado.BookSource, overwrite bool) (Imp
 	return res, nil
 }
 
-func (s *Store) UpdateSourceMeta(id string, enabled *bool, minIntervalMS *int64, clearInterval bool, deviceID *string, clearDevice bool, rawSource *legado.BookSource) (ManagedSource, bool, error) {
+func (s *Store) UpdateSourceMeta(id string, p SourceMetaPatch) (ManagedSource, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.sources[id]
 	if !ok {
 		return ManagedSource{}, false, nil
 	}
-	if rawSource != nil {
-		cur.Source = *rawSource
+	if p.RawSource != nil {
+		cur.Source = *p.RawSource
 	}
-	if enabled != nil {
-		cur.Enabled = *enabled
-		b := *enabled
+	if p.Enabled != nil {
+		cur.Enabled = *p.Enabled
+		b := *p.Enabled
 		cur.Source.Enabled = &b
 	}
-	if clearInterval {
+	if p.ClearDisplayName {
+		cur.DisplayName = nil
+	} else if p.DisplayName != nil {
+		t := strings.TrimSpace(*p.DisplayName)
+		if t == "" {
+			cur.DisplayName = nil
+		} else {
+			cur.DisplayName = &t
+		}
+	}
+	if p.ClearDisplayGroup {
+		cur.DisplayGroup = nil
+	} else if p.DisplayGroup != nil {
+		t := strings.TrimSpace(*p.DisplayGroup)
+		if t == "" {
+			cur.DisplayGroup = nil
+		} else {
+			cur.DisplayGroup = &t
+		}
+	}
+	if p.ClearInterval {
 		cur.MinIntervalMS = nil
-	} else if minIntervalMS != nil {
-		if *minIntervalMS < 0 {
+	} else if p.MinIntervalMS != nil {
+		if *p.MinIntervalMS < 0 {
 			cur.MinIntervalMS = nil
 		} else {
-			v := *minIntervalMS
+			v := *p.MinIntervalMS
 			cur.MinIntervalMS = &v
 		}
 	}
-	if clearDevice {
+	if p.ClearDevice {
 		cur.DeviceID = nil
-	} else if deviceID != nil {
-		t := strings.TrimSpace(*deviceID)
+	} else if p.DeviceID != nil {
+		t := strings.TrimSpace(*p.DeviceID)
 		if t == "" {
 			cur.DeviceID = nil
 		} else {

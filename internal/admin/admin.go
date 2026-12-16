@@ -372,6 +372,10 @@ func (h *Handler) formatManagedSource(m store.ManagedSource) map[string]any {
 	return map[string]any{
 		"id":              m.ID,
 		"enabled":         m.Enabled,
+		"displayName":     m.DisplayName,
+		"displayGroup":    m.DisplayGroup,
+		"publicName":      m.PublicName(),
+		"publicGroup":     m.PublicGroup(),
 		"minIntervalMs":   m.MinIntervalMS,
 		"deviceId":        m.DeviceID,
 		"createdAt":       m.CreatedAt,
@@ -491,20 +495,33 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 
 	case action == "" && (r.Method == http.MethodPatch || r.Method == http.MethodPut):
 		var patch struct {
-			Enabled       *bool              `json:"enabled"`
-			MinIntervalMS *int64             `json:"minIntervalMs"`
-			ClearInterval bool               `json:"clearInterval"`
-			DeviceID      *string            `json:"deviceId"`
-			ClearDevice   bool               `json:"clearDevice"`
-			Source        *legado.BookSource `json:"source"`
+			Enabled           *bool              `json:"enabled"`
+			DisplayName       *string            `json:"displayName"`
+			ClearDisplayName  bool               `json:"clearDisplayName"`
+			DisplayGroup      *string            `json:"displayGroup"`
+			ClearDisplayGroup bool               `json:"clearDisplayGroup"`
+			MinIntervalMS     *int64             `json:"minIntervalMs"`
+			ClearInterval     bool               `json:"clearInterval"`
+			DeviceID          *string            `json:"deviceId"`
+			ClearDevice       bool               `json:"clearDevice"`
+			Source            *legado.BookSource `json:"source"`
 		}
 		if err := readJSONBody(r, &patch); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		updated, found, err := h.store.UpdateSourceMeta(
-			id, patch.Enabled, patch.MinIntervalMS, patch.ClearInterval, patch.DeviceID, patch.ClearDevice, patch.Source,
-		)
+		updated, found, err := h.store.UpdateSourceMeta(id, store.SourceMetaPatch{
+			Enabled:           patch.Enabled,
+			DisplayName:       patch.DisplayName,
+			ClearDisplayName:  patch.ClearDisplayName,
+			DisplayGroup:      patch.DisplayGroup,
+			ClearDisplayGroup: patch.ClearDisplayGroup,
+			MinIntervalMS:     patch.MinIntervalMS,
+			ClearInterval:     patch.ClearInterval,
+			DeviceID:          patch.DeviceID,
+			ClearDevice:       patch.ClearDevice,
+			RawSource:         patch.Source,
+		})
 		if !found {
 			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "书源不存在"})
 			return

@@ -303,7 +303,7 @@ func (s *Server) mapBookItems(base string, managed store.ManagedSource, raw []le
 		ref := s.Store.Contexts.PutBook(managed.ID, ctx)
 		items = append(items, BookItem{
 			SourceID:      managed.ID,
-			SourceName:    managed.Source.BookSourceName,
+			SourceName:    managed.PublicName(),
 			Ref:           ref,
 			BookURL:       b.BookURL,
 			BookAPIURL:    s.buildBookAPIURL(base, managed.ID, ref, b.BookURL),
@@ -331,8 +331,8 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 		hasExplore := strings.TrimSpace(m.Source.ExploreURL) != "" || m.Source.IsJSBookSource()
 		row := map[string]any{
 			"id":         m.ID,
-			"name":       m.Source.BookSourceName,
-			"group":      m.Source.BookSourceGroup,
+			"name":       m.PublicName(),
+			"group":      m.PublicGroup(),
 			"type":       m.Source.BookSourceType,
 			"hasSearch":  strings.TrimSpace(m.Source.SearchURL) != "" || m.Source.IsJSBookSource(),
 			"hasExplore": hasExplore,
@@ -563,7 +563,7 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 	}
 	detail := BookDetail{
 		SourceID:      managed.ID,
-		SourceName:    managed.Source.BookSourceName,
+		SourceName:    managed.PublicName(),
 		Ref:           ref,
 		BookURL:       updated.BookURL,
 		TocURL:        tocURL,
@@ -811,10 +811,20 @@ func (s *Server) handleLegadoSource(w http.ResponseWriter, r *http.Request) {
 	kindsBySource := make(map[string][]legado.ExploreKind, len(targets))
 	inputs := make([]legado.ThinSourceInput, 0, len(targets))
 	for _, m := range targets {
+		dn := ""
+		if m.DisplayName != nil {
+			dn = *m.DisplayName
+		}
+		dg := ""
+		if m.DisplayGroup != nil {
+			dg = *m.DisplayGroup
+		}
 		inputs = append(inputs, legado.ThinSourceInput{
-			ID:      m.ID,
-			Source:  m.Source,
-			Enabled: m.Enabled,
+			ID:           m.ID,
+			Source:       m.Source,
+			Enabled:      m.Enabled,
+			DisplayName:  dn,
+			DisplayGroup: dg,
 		})
 		if strings.TrimSpace(m.Source.ExploreURL) != "" {
 			if kinds, err := s.getExploreKindsCached(r.Context(), m); err == nil && len(kinds) > 0 {

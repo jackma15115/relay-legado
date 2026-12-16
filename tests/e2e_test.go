@@ -982,3 +982,121 @@ func TestSiblingAbortEmptyAndRestartResilience(t *testing.T) {
 		t.Fatalf("content failed after relay restart with cold Contexts: %d %v", rcResp.StatusCode, rcBody)
 	}
 }
+
+func TestCustomDisplayNameHidesUpstreamName(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"id": "1", "title": "测试书", "author": "作者"}},
+			})
+		case "/book":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"title": "测试书", "intro": "简介", "toc": "/toc",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	ts1, _ := newTestRelayServer(t, dataDir, 0)
+	cookie := adminLoginCookie(t, ts1.URL, "test-admin-secret-token")
+
+	const secretOrigName = "PRIVATE_UPSTREAM_BRAND"
+	const secretOrigGroup = "PRIVATE_UPSTREAM_GROUP"
+
+	src := map[string]any{
+		"bookSourceUrl":   upstream.URL,
+		"bookSourceName":  secretOrigName,
+		"bookSourceGroup": secretOrigGroup,
+		"searchUrl":       upstream.URL + "/search?q={{key}}",
+		"ruleSearch": map[string]any{
+			"bookList": "$.items",
+			"name":     "$.title",
+			"author":   "$.author",
+			"bookUrl":  `@js: source.getKey() + "/book"`,
+		},
+		"ruleBookInfo": map[string]any{
+			"name":   "$.title",
+			"intro":  "$.intro",
+			"tocUrl": "$.toc",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts1.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d", impResp.StatusCode)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 仅设置自定义对外名称（不设置分组）——原名与原分组均不得泄露到下游！
+	patchResp, _ := adminJSON(t, ts1.URL, cookie, http.MethodPatch, "/admin/api/sources/"+sourceID, map[string]any{
+		"displayName": "云端书库 A",
+	})
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch displayName failed: %d", patchResp.StatusCode)
+	}
+
+	checkNoLeak := func(baseURL, expectedName, expectedGroup string) {
+		t.Helper()
+		// /api/v1/sources
+		_, srcs := getJSON(t, baseURL+"/api/v1/sources", nil)
+		sRaw, _ := json.Marshal(srcs)
+		if strings.Contains(string(sRaw), secretOrigName) || strings.Contains(string(sRaw), secretOrigGroup) {
+			t.Fatalf("/api/v1/sources leaked upstream name/group: %s", string(sRaw))
+		}
+		first := srcs["data"].([]any)[0].(map[string]any)
+		if first["name"] != expectedName || first["group"] != expectedGroup {
+			t.Fatalf("unexpected /api/v1/sources name/group: %+v", first)
+		}
+
+		// /api/v1/legado-source
+		resp, err := http.Get(baseURL + "/api/v1/legado-source")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		rawThin, _ := io.ReadAll(resp.Body)
+		if strings.Contains(string(rawThin), secretOrigName) || strings.Contains(string(rawThin), secretOrigGroup) {
+			t.Fatalf("/api/v1/legado-source leaked upstream name/group: %s", string(rawThin))
+		}
+		var thin []legado.BookSource
+		if err := json.Unmarshal(rawThin, &thin); err != nil || len(thin) != 1 {
+			t.Fatalf("invalid thin source: %v %s", err, string(rawThin))
+		}
+		if thin[0].BookSourceName != expectedName || thin[0].BookSourceGroup != expectedGroup {
+			t.Fatalf("unexpected thin name/group: got %q / %q", thin[0].BookSourceName, thin[0].BookSourceGroup)
+		}
+
+		// /api/v1/search & /api/v1/book
+		_, sr := getJSON(t, baseURL+"/api/v1/search?source="+sourceID+"&q=x", nil)
+		srRaw, _ := json.Marshal(sr)
+		if strings.Contains(string(srRaw), secretOrigName) {
+			t.Fatalf("/api/v1/search leaked upstream name: %s", string(srRaw))
+		}
+		bookAPI := sr["data"].([]any)[0].(map[string]any)["bookApiUrl"].(string)
+		_, br := getJSON(t, bookAPI, nil)
+		brRaw, _ := json.Marshal(br)
+		if strings.Contains(string(brRaw), secretOrigName) {
+			t.Fatalf("/api/v1/book leaked upstream name: %s", string(brRaw))
+		}
+	}
+
+	checkNoLeak(ts1.URL, "云端书库 A", "Relay")
+
+	// 2. 同时自定义对外分组，并验证跨重启持久化
+	patchResp2, _ := adminJSON(t, ts1.URL, cookie, http.MethodPatch, "/admin/api/sources/"+sourceID, map[string]any{
+		"displayName":  "精选小说",
+		"displayGroup": "精选,自建",
+	})
+	if patchResp2.StatusCode != http.StatusOK {
+		t.Fatalf("patch displayGroup failed: %d", patchResp2.StatusCode)
+	}
+	ts1.Close()
+
+	ts2, _ := newTestRelayServer(t, dataDir, 0)
+	checkNoLeak(ts2.URL, "精选小说", "精选,自建")
+}

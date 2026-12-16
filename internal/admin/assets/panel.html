@@ -602,6 +602,14 @@
     </div>
     <div class="grid-2" style="gap:10px">
       <div class="field">
+        <label>对外下发名称（自定义，不向下游暴露原名）</label>
+        <input id="edit-display-name" type="text" placeholder="留空默认 [Relay] 原书源名"/>
+      </div>
+      <div class="field">
+        <label>对外下发分组（可选）</label>
+        <input id="edit-display-group" type="text" placeholder="自定义名称时留空默认为 Relay"/>
+      </div>
+      <div class="field">
         <label>单源限流间隔（ms，留空跟随全局）</label>
         <input id="edit-interval" type="number" min="0" max="60000" placeholder="跟随全局"/>
       </div>
@@ -740,7 +748,7 @@ function renderSources() {
     if (flt === 'enabled' && !item.enabled) return false;
     if (flt === 'disabled' && item.enabled) return false;
     if (!kw) return true;
-    const hay = [item.bookSourceName, item.bookSourceGroup, item.bookSourceUrl, item.id].join(' ').toLowerCase();
+    const hay = [item.bookSourceName, item.displayName, item.bookSourceGroup, item.displayGroup, item.bookSourceUrl, item.id].join(' ').toLowerCase();
     return hay.includes(kw);
   });
 
@@ -761,10 +769,16 @@ function renderSources() {
     if (st.hasUserInfo) credInfo.push('已登录');
     const credText = credInfo.length ? credInfo.join(' · ') : '无状态';
     const intervalText = item.minIntervalMs != null ? (item.minIntervalMs + ' ms') : '全局默认';
+    const shownName = item.displayName || item.bookSourceName;
+    const shownGroup = item.displayGroup || (item.displayName ? 'Relay' : item.bookSourceGroup);
+    const aliasHint = item.displayName
+      ? '<div class="muted" style="font-size:12px">已自定义对外名（原源名：' + esc(item.bookSourceName) + '）</div>'
+      : '';
     return '<tr>' +
-      '<td><div><strong>' + esc(item.bookSourceName) + '</strong> ' +
-        (item.bookSourceGroup ? '<span class="pill off">' + esc(item.bookSourceGroup) + '</span>' : '') +
-      '</div><div class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(item.bookSourceUrl) + '</div></td>' +
+      '<td><div><strong>' + esc(shownName) + '</strong> ' +
+        (item.displayName ? '<span class="pill ok">自定义下发</span> ' : '') +
+        (shownGroup ? '<span class="pill off">' + esc(shownGroup) + '</span>' : '') +
+      '</div>' + aliasHint + '<div class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(item.bookSourceUrl) + '</div></td>' +
       '<td><div class="row" style="gap:5px">' + (caps.join('') || '<span class="muted">-</span>') + '</div></td>' +
       '<td><div>' + (item.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill off">停用</span>') + '</div>' +
         '<div class="muted" style="font-size:12px;margin-top:3px">' + esc(credText) + '</div></td>' +
@@ -1144,7 +1158,9 @@ function openEditModal(id) {
   const item = STATE.sources.find(s => s.id === id);
   if (!item) return;
   STATE.activeSourceId = id;
-  document.getElementById('edit-title').textContent = '编辑书源 · ' + item.bookSourceName;
+  document.getElementById('edit-title').textContent = '编辑书源 · ' + (item.displayName || item.bookSourceName);
+  document.getElementById('edit-display-name').value = item.displayName || '';
+  document.getElementById('edit-display-group').value = item.displayGroup || '';
   document.getElementById('edit-interval').value = item.minIntervalMs != null ? item.minIntervalMs : '';
   document.getElementById('edit-device').value = item.deviceId || '';
   document.getElementById('edit-json').value = JSON.stringify(item.source || {}, null, 2);
@@ -1158,13 +1174,19 @@ async function submitEditSource() {
   } catch (e) {
     return toast('书源 JSON 语法错误：' + e.message, true);
   }
+  const dnStr = document.getElementById('edit-display-name').value.trim();
+  const dgStr = document.getElementById('edit-display-group').value.trim();
   const intStr = document.getElementById('edit-interval').value.trim();
   const devStr = document.getElementById('edit-device').value.trim();
   const payload = {
     source: parsedSource,
+    clearDisplayName: dnStr === '',
+    clearDisplayGroup: dgStr === '',
     clearInterval: intStr === '',
     clearDevice: devStr === ''
   };
+  if (dnStr !== '') payload.displayName = dnStr;
+  if (dgStr !== '') payload.displayGroup = dgStr;
   if (intStr !== '') payload.minIntervalMs = parseInt(intStr, 10);
   if (devStr !== '') payload.deviceId = devStr;
   try {
