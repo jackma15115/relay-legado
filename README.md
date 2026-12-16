@@ -10,7 +10,7 @@
 它在服务端直接运行任意标准 Legado 书源（CSS / XPath / JSONPath / Regex / `@js:` / `jsLib` / `mainJs` / `Packages.javax.crypto` AES-GCM·CBC·ECB·DES / `data:` Hex 伪协议 / GBK·Big5 编码 / `startBrowserAwait` 交互式子菜单），集中托管每个书源的登录会话、Cookie、限流与缓存，并向下游客户端统一暴露：
 
 1. **极简标准化 JSON API**（`/api/v1/*`）
-2. **自动生成的零 JS 薄书源 JSON**（`/api/v1/legado-source`），可直接导入静态 Web 阅读器或 Android Legado 客户端。
+2. **自动生成的零 JS 薄书源 JSON**（`/api/v1/legado-source`），可直接导入任意支持 Legado 3.0 书源的客户端。
 
 ---
 
@@ -25,7 +25,6 @@
   - [方式四：从源码编译或 `go install`](#方式四从源码编译或-go-install)
 - [环境变量说明](#环境变量说明)
 - [公开 API 参考](#公开-api-参考)
-- [下游客户端接入](#下游客户端接入)
 - [安全模型与数据目录](#安全模型与数据目录)
 - [开发、构建与发布](#开发构建与发布)
 
@@ -35,10 +34,10 @@
 
 ```text
 +--------------------------+        +--------------------------------------------+        +---------------------+
-|  下游阅读客户端           |        |             relay-legado (Go)              |        |  任意上游书源站点    |
-|  - 静态 Web 阅读器        |  JSON  |  /api/v1/*  (CORS + Client API Key + LRU)  |  HTTP  |  - HTML (UTF-8/GBK) |
-|  - Android Legado        +------->+  runner     (每源串行锁 + 限流 + 超时中断)  +------->+  - 加密 JSON API    |
-|  - 任意自定义客户端       |        |  legado     (Goja JS 沙箱 + 规则引擎)      |  SSRF  |  - 登录态 Cookie 站 |
+|  客户端 / 调用方          |        |             relay-legado (Go)              |        |  任意上游书源站点    |
+|  - Legado 客户端          |  JSON  |  /api/v1/*  (CORS + Client API Key + LRU)  |  HTTP  |  - HTML (UTF-8/GBK) |
+|  - 第三方阅读器 / App     +------->+  runner     (每源串行锁 + 限流 + 超时中断)  +------->+  - 加密 JSON API    |
+|  - 自定义 HTTP 客户端     |        |  legado     (Goja JS 沙箱 + 规则引擎)      |  SSRF  |  - 登录态 Cookie 站 |
 |                          |        |  store      (JSON 持久化 + 上下文补水表)    |  Guard |  - 纯 JS mainJs 源  |
 +--------------------------+        +--------------------------------------------+        +---------------------+
                                                         ^
@@ -66,7 +65,7 @@ relay-legado/
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml               # PR/Push 自动执行 gofmt、go vet、go test -race 与多架构 Docker 验证
-│       └── release.yml          # Tag/手动触发编译 9 种全平台二进制 Release 与 amd64/arm64 GHCR 镜像
+│       └── release.yml          # 推送 main / Tag 自动递增版本号、发布 9 平台二进制 Release 与 amd64/arm64 镜像
 ├── cmd/
 │   └── relay/
 │       └── main.go              # 进程入口、HTTP 服务与优雅关闭（SIGINT/SIGTERM）
@@ -96,25 +95,44 @@ relay-legado/
 
 ### 方式一：下载预编译 Release 二进制
 
-前往 [Releases 页面](https://github.com/jackma15115/relay-legado/releases) 下载对应平台的压缩包（均附带 `checksums.txt` SHA-256 校验值）：
+常用平台可直接执行下面命令一键下载最新版本并解压：
 
-| 操作系统 | 架构 | 文件名模式 | 典型适用设备 |
-| --- | --- | --- | --- |
-| **Linux** | x64 (`amd64`) | `relay-legado_<ver>_linux_amd64.tar.gz` | 常规 x86_64 服务器 / VPS / 桌面 |
-| **Linux** | x86 (`386`) | `relay-legado_<ver>_linux_386.tar.gz` | 32 位 x86 主机 |
-| **Linux** | ARM64 (`arm64`) | `relay-legado_<ver>_linux_arm64.tar.gz` | Oracle ARM / AWS Graviton / 树莓派 4/5 / ARM64 NAS |
-| **Linux** | ARMv7 (`armv7`) | `relay-legado_<ver>_linux_armv7.tar.gz` | 32 位 ARM 树莓派 / OpenWrt / 路由器 / NAS |
-| **Windows** | x64 (`amd64`) | `relay-legado_<ver>_windows_amd64.zip` | 64 位 Windows |
-| **Windows** | x86 (`386`) | `relay-legado_<ver>_windows_386.zip` | 32 位 Windows |
-| **Windows** | ARM64 (`arm64`) | `relay-legado_<ver>_windows_arm64.zip` | ARM64 Windows 设备 |
-| **macOS** | Intel (`amd64`) | `relay-legado_<ver>_darwin_amd64.tar.gz` | Intel Mac |
-| **macOS** | Apple Silicon (`arm64`) | `relay-legado_<ver>_darwin_arm64.tar.gz` | M1 / M2 / M3 / M4 Mac |
+**Linux x64（`amd64`）：**
 
-解压后启动示例（Linux / macOS）：
+```bash
+curl -fSL https://github.com/jackma15115/relay-legado/releases/latest/download/relay-legado-linux-amd64.tar.gz | tar -xz
+cd relay-legado
+```
+
+**Linux ARM64（Oracle ARM / 树莓派 / ARM NAS）：**
+
+```bash
+curl -fSL https://github.com/jackma15115/relay-legado/releases/latest/download/relay-legado-linux-arm64.tar.gz | tar -xz
+cd relay-legado
+```
+
+**macOS Apple Silicon（M1–M4）：**
+
+```bash
+curl -fSL https://github.com/jackma15115/relay-legado/releases/latest/download/relay-legado-darwin-arm64.tar.gz | tar -xz
+cd relay-legado
+```
+
+**Windows x64（PowerShell）：**
+
+```powershell
+irm https://github.com/jackma15115/relay-legado/releases/latest/download/relay-legado-windows-amd64.zip -OutFile relay-legado.zip
+Expand-Archive relay-legado.zip -DestinationPath . -Force
+cd relay-legado
+```
+
+> 其他平台（`linux-386`、`linux-armv7`、`windows-386`、`windows-arm64`、`darwin-amd64`）与 `checksums.txt` 可直接前往 [Releases 页面](https://github.com/jackma15115/relay-legado/releases/latest) 下载。
+
+启动示例（Linux / macOS）：
 
 ```bash
 export RELAY_ADMIN_TOKEN="<your-strong-admin-token>"
-export RELAY_CORS_ORIGINS="https://your-reader.pages.dev"
+export RELAY_CORS_ORIGINS="https://example.com"
 ./relay-legado
 ```
 
@@ -122,7 +140,7 @@ Windows PowerShell 启动示例：
 
 ```powershell
 $env:RELAY_ADMIN_TOKEN = "<your-strong-admin-token>"
-$env:RELAY_CORS_ORIGINS = "https://your-reader.pages.dev"
+$env:RELAY_CORS_ORIGINS = "https://example.com"
 .\relay-legado.exe
 ```
 
@@ -139,14 +157,11 @@ docker run -d --name relay-legado \
   -v "$(pwd)/relay-data:/data" \
   -e RELAY_ADMIN_TOKEN="<your-strong-admin-token>" \
   -e RELAY_PUBLIC_URL="https://relay.example.com" \
-  -e RELAY_CORS_ORIGINS="https://your-reader.pages.dev" \
+  -e RELAY_CORS_ORIGINS="https://example.com" \
   ghcr.io/jackma15115/relay-legado:latest
 ```
 
-可用镜像标签：
-- `ghcr.io/jackma15115/relay-legado:latest`（最新稳定 Release 或 `main` 分支）
-- `ghcr.io/jackma15115/relay-legado:vX.Y.Z` / `:X.Y` / `:X`（语义化版本固定标签）
-- `ghcr.io/jackma15115/relay-legado:main`（`main` 分支最新构建）
+可用镜像标签：`latest`（最新稳定版）、`main`（最新主分支构建），以及具体版本标签（如 `v0.1.0`、`0.1`）。
 
 ### 方式三：Docker Compose 部署
 
@@ -199,7 +214,7 @@ make build
 | --- | --- | --- |
 | `RELAY_CLIENT_AUTH_REQUIRED` | `false` | 是否强制 `/api/v1/*` 校验客户端 API Key |
 | `RELAY_CLIENT_API_KEY` | `""` | 下游客户端访问口令 |
-| `RELAY_CORS_ORIGINS` | `""` | 允许跨站访问 `/api/v1/*` 的前端源，支持 `*`、精确域名、通配符 `https://*.pages.dev`、RE2 正则 `/pattern/` 或 `re:pattern` |
+| `RELAY_CORS_ORIGINS` | `""` | 允许跨站访问 `/api/v1/*` 的前端源，支持 `*`、精确域名、通配符 `https://*.example.com`、RE2 正则 `/pattern/` 或 `re:pattern` |
 | `RELAY_DEVICE_ID` | `""` | 默认 `java.deviceID()`；留空时首次启动自动生成 16 位十六进制 Android ID 并持久化 |
 | `RELAY_DEFAULT_INTERVAL_MS` | `500` | 默认单书源请求最小间隔（ms） |
 | `RELAY_CACHE_TTL_EXPLORE_KINDS` | `3600` | 发现分类缓存时长（秒，0 为关闭） |
@@ -231,37 +246,6 @@ make build
 | `GET` | `/api/v1/content` | `source`, `ref`, `bookRef`, `url` | 获取格式化后的章节正文 |
 | `GET` | `/api/v1/asset` | `source`, `url` | 带源 Cookie / Referer 代理封面图片（仅允许 `image/*`） |
 | `GET` | `/api/v1/legado-source` | `source`, `aggregate`, `aggregateOnly`, `proxyCover`, `includeKey` | 导出标准零 JS Legado 薄书源 JSON 数组 |
-
----
-
-## 下游客户端接入
-
-### 1. 静态 Web 阅读器（构建期预设）
-
-在阅读器主项目的 `site.config.json` 中配置 `relay` 字段，构建后的静态站点打开即自动同步薄书源：
-
-```json
-{
-  "relay": {
-    "url": "https://relay.example.com",
-    "apiKey": "",
-    "autoSync": true,
-    "proxyCover": false
-  }
-}
-```
-
-### 2. 静态 Web 阅读器（开放手动模式）
-
-在阅读器「书源管理 → 导入书源 → 从 Relay」填入 Relay 地址（及可选 API Key）即可一键导入。
-
-### 3. Android Legado 客户端
-
-在 Legado 中进入「我的 → 书源管理 → 网络导入」，粘贴：
-
-- 逐源薄书源：`https://relay.example.com/api/v1/legado-source`
-- 含全源聚合：`https://relay.example.com/api/v1/legado-source?aggregate=1`
-- 若启用了客户端 API Key，可在查询串追加 `&apiKey=<KEY>&includeKey=1`。
 
 ---
 
@@ -307,11 +291,9 @@ make build-darwin-arm64
 make docker
 ```
 
-### 触发自动发布（GitHub Actions）
+### 自动发布（GitHub Actions）
 
-推送语义化版本标签（`v*`）即可自动执行测试、编译全平台 9 种二进制压缩包 + `checksums.txt` 创建 GitHub Release，并同步推送 `linux/amd64` + `linux/arm64` 多架构 Docker 镜像至 GHCR：
+推送到 `main` 分支即会自动执行测试、按已有 `v*` 标签自动递增补丁版本号（首次为 `v0.1.0`，之后依次 `v0.1.1`…）、编译 9 平台二进制压缩包与 `checksums.txt` 自动创建 Tag 与 GitHub Release，并同步推送 `linux/amd64` + `linux/arm64` 多架构镜像至 GHCR：
 
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
+- 提交信息包含 `[minor]` 时递增次版本（如 `v0.1.1` → `v0.2.0`），包含 `[major]` 时递增主版本（`v1.0.0`），包含 `[skip release]` 时跳过本次发版。
+- 也支持手动推送自定义标签（`git tag v1.0.0 && git push origin v1.0.0`）或在 Actions 页面通过 `workflow_dispatch` 手动指定版本发布。
