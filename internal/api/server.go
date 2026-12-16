@@ -1,0 +1,822 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/jackma15115/relay-legado/internal/admin"
+	"github.com/jackma15115/relay-legado/internal/config"
+	"github.com/jackma15115/relay-legado/internal/legado"
+	"github.com/jackma15115/relay-legado/internal/netx"
+	"github.com/jackma15115/relay-legado/internal/runner"
+	"github.com/jackma15115/relay-legado/internal/store"
+)
+
+// Version 可在编译期通过 -ldflags "-X github.com/jackma15115/relay-legado/internal/api.Version=vX.Y.Z" 注入。
+var Version = "dev"
+
+type BookItem struct {
+	SourceID      string `json:"sourceId"`
+	SourceName    string `json:"sourceName"`
+	Ref           string `json:"ref"`
+	BookURL       string `json:"bookUrl"`
+	BookAPIURL    string `json:"bookApiUrl"`
+	Name          string `json:"name"`
+	Author        string `json:"author"`
+	Kind          string `json:"kind,omitempty"`
+	Intro         string `json:"intro,omitempty"`
+	CoverURL      string `json:"coverUrl,omitempty"`
+	CoverProxyURL string `json:"coverProxyUrl,omitempty"`
+	LastChapter   string `json:"lastChapter,omitempty"`
+	WordCount     string `json:"wordCount,omitempty"`
+}
+
+type BookDetail struct {
+	SourceID      string `json:"sourceId"`
+	SourceName    string `json:"sourceName"`
+	Ref           string `json:"ref"`
+	BookURL       string `json:"bookUrl"`
+	TocURL        string `json:"tocUrl"`
+	TocAPIURL     string `json:"tocApiUrl"`
+	Name          string `json:"name"`
+	Author        string `json:"author"`
+	Kind          string `json:"kind,omitempty"`
+	Intro         string `json:"intro,omitempty"`
+	CoverURL      string `json:"coverUrl,omitempty"`
+	CoverProxyURL string `json:"coverProxyUrl,omitempty"`
+	LastChapter   string `json:"lastChapter,omitempty"`
+	WordCount     string `json:"wordCount,omitempty"`
+}
+
+type ChapterItem struct {
+	Index         int    `json:"index"`
+	Ref           string `json:"ref"`
+	Title         string `json:"title"`
+	URL           string `json:"url"`
+	ContentAPIURL string `json:"contentApiUrl"`
+	IsVolume      bool   `json:"isVolume,omitempty"`
+	IsVip         bool   `json:"isVip,omitempty"`
+}
+
+// Server 聚合公开 /api/v1/* 中继接口与 /admin/* 管理面板。
+type Server struct {
+	Cfg    *config.Config
+	Store  *store.Store
+	Stats  *store.Stats
+	Runner *runner.Runner
+	Admin  *admin.Handler
+}
+
+func NewServer(cfg *config.Config) *Server {
+	st := store.New(cfg.DataDir)
+	stats := store.NewStats()
+	r := runner.New(cfg, st, stats)
+	adm := admin.New(cfg, st, stats, r)
+	return &Server{
+		Cfg:    cfg,
+		Store:  st,
+		Stats:  stats,
+		Runner: r,
+		Admin:  adm,
+	}
+}
+
+func writeAPIJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request) (handled bool) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	allowOrigin, allowed, configured := s.Cfg.MatchCORS(origin)
+	if allowed {
+		w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+		if allowOrigin != "*" {
+			w.Header().Add("Vary", "Origin")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Relay-Key")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+	}
+	if r.Method == http.MethodOptions {
+		if origin != "" && configured && !allowed {
+			w.WriteHeader(http.StatusForbidden)
+			return true
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}
+
+func (s *Server) checkClientAuth(r *http.Request) bool {
+	set := s.Cfg.Snapshot()
+	if !set.RequireClientAuth {
+		return true
+	}
+	if strings.TrimSpace(set.ClientAPIKey) == "" {
+		return false
+	}
+	var candidate string
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		candidate = strings.TrimSpace(auth[7:])
+	}
+	if candidate == "" {
+		candidate = strings.TrimSpace(r.Header.Get("X-API-Key"))
+	}
+	if candidate == "" {
+		candidate = strings.TrimSpace(r.Header.Get("X-Relay-Key"))
+	}
+	if candidate == "" {
+		candidate = strings.TrimSpace(r.URL.Query().Get("apiKey"))
+	}
+	if candidate == "" {
+		return false
+	}
+	return config.SubtleEqual(candidate, set.ClientAPIKey)
+}
+
+func (s *Server) resolveBaseURL(r *http.Request) string {
+	if s.Cfg.PublicURL != "" {
+		return strings.TrimRight(s.Cfg.PublicURL, "/")
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		scheme = "https"
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return ""
+	}
+	return scheme + "://" + host
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+
+	if p == "/" {
+		http.Redirect(w, r, "/admin/", http.StatusFound)
+		return
+	}
+	if p == "/admin" || strings.HasPrefix(p, "/admin/") {
+		s.Admin.ServeHTTP(w, r)
+		return
+	}
+
+	if p == "/healthz" {
+		if s.applyCORS(w, r) {
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"status":  "ok",
+			"version": Version,
+		})
+		return
+	}
+
+	if strings.HasPrefix(p, "/api/v1/") {
+		if s.applyCORS(w, r) {
+			return
+		}
+		if !s.checkClientAuth(r) {
+			writeAPIJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "缺少或无效的客户端访问口令"})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeAPIJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "Method Not Allowed"})
+			return
+		}
+		switch p {
+		case "/api/v1/sources":
+			s.Stats.RecordRequest("sources")
+			s.handleSources(w, r)
+		case "/api/v1/explore/kinds":
+			s.Stats.RecordRequest("explore/kinds")
+			s.handleExploreKinds(w, r)
+		case "/api/v1/search":
+			s.Stats.RecordRequest("search")
+			s.handleSearch(w, r)
+		case "/api/v1/explore":
+			s.Stats.RecordRequest("explore")
+			s.handleExplore(w, r)
+		case "/api/v1/book":
+			s.Stats.RecordRequest("book")
+			s.handleBook(w, r)
+		case "/api/v1/toc":
+			s.Stats.RecordRequest("toc")
+			s.handleToc(w, r)
+		case "/api/v1/content":
+			s.Stats.RecordRequest("content")
+			s.handleContent(w, r)
+		case "/api/v1/asset":
+			s.Stats.RecordRequest("asset")
+			s.handleAsset(w, r)
+		case "/api/v1/legado-source":
+			s.Stats.RecordRequest("legado-source")
+			s.handleLegadoSource(w, r)
+		default:
+			writeAPIJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "API 路径不存在"})
+		}
+		return
+	}
+
+	writeAPIJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "Not Found"})
+}
+
+func parsePageParam(raw string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 1
+	}
+	return n
+}
+
+func (s *Server) lookupEnabledSource(id string) (store.ManagedSource, int, string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return store.ManagedSource{}, http.StatusBadRequest, "缺少 source 参数"
+	}
+	m, ok := s.Store.GetSource(id)
+	if !ok {
+		return store.ManagedSource{}, http.StatusNotFound, "未找到指定书源: " + id
+	}
+	if !m.Enabled {
+		return store.ManagedSource{}, http.StatusForbidden, "该书源已停用"
+	}
+	return m, 0, ""
+}
+
+func (s *Server) buildBookAPIURL(base, sourceID, ref, bookURL string) string {
+	return base + "/api/v1/book?source=" + url.QueryEscape(sourceID) +
+		"&ref=" + url.QueryEscape(ref) +
+		"&url=" + url.QueryEscape(bookURL)
+}
+
+func (s *Server) buildTocAPIURL(base, sourceID, ref, tocURL string) string {
+	return base + "/api/v1/toc?source=" + url.QueryEscape(sourceID) +
+		"&ref=" + url.QueryEscape(ref) +
+		"&url=" + url.QueryEscape(tocURL)
+}
+
+func (s *Server) buildContentAPIURL(base, sourceID, chRef, bookRef, chURL string) string {
+	return base + "/api/v1/content?source=" + url.QueryEscape(sourceID) +
+		"&ref=" + url.QueryEscape(chRef) +
+		"&bookRef=" + url.QueryEscape(bookRef) +
+		"&url=" + url.QueryEscape(chURL)
+}
+
+func (s *Server) buildCoverProxyURL(base, sourceID, coverURL string) string {
+	if strings.TrimSpace(coverURL) == "" {
+		return ""
+	}
+	return base + "/api/v1/asset?source=" + url.QueryEscape(sourceID) + "&url=" + url.QueryEscape(coverURL)
+}
+
+func (s *Server) mapBookItems(base string, managed store.ManagedSource, raw []legado.SearchBook) []BookItem {
+	items := make([]BookItem, 0, len(raw))
+	for _, b := range raw {
+		ctx := legado.BookContext{
+			BookURL:            b.BookURL,
+			TocURL:             b.TocURL,
+			Origin:             b.Origin,
+			OriginName:         b.OriginName,
+			Type:               b.Type,
+			Name:               b.Name,
+			Author:             b.Author,
+			Kind:               b.Kind,
+			CoverURL:           b.CoverURL,
+			Intro:              b.Intro,
+			WordCount:          b.WordCount,
+			LatestChapterTitle: b.LatestChapterTitle,
+			Variable:           b.Variable,
+			InfoHTML:           b.InfoHTML,
+		}
+		ref := s.Store.Contexts.PutBook(managed.ID, ctx)
+		items = append(items, BookItem{
+			SourceID:      managed.ID,
+			SourceName:    managed.Source.BookSourceName,
+			Ref:           ref,
+			BookURL:       b.BookURL,
+			BookAPIURL:    s.buildBookAPIURL(base, managed.ID, ref, b.BookURL),
+			Name:          b.Name,
+			Author:        b.Author,
+			Kind:          b.Kind,
+			Intro:         b.Intro,
+			CoverURL:      b.CoverURL,
+			CoverProxyURL: s.buildCoverProxyURL(base, managed.ID, b.CoverURL),
+			LastChapter:   b.LatestChapterTitle,
+			WordCount:     b.WordCount,
+		})
+	}
+	return items
+}
+
+func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
+	base := s.resolveBaseURL(r)
+	list := s.Store.ListSources()
+	out := make([]map[string]any, 0, len(list))
+	for _, m := range list {
+		if !m.Enabled {
+			continue
+		}
+		hasExplore := strings.TrimSpace(m.Source.ExploreURL) != "" || m.Source.IsJSBookSource()
+		row := map[string]any{
+			"id":         m.ID,
+			"name":       m.Source.BookSourceName,
+			"group":      m.Source.BookSourceGroup,
+			"type":       m.Source.BookSourceType,
+			"hasSearch":  strings.TrimSpace(m.Source.SearchURL) != "" || m.Source.IsJSBookSource(),
+			"hasExplore": hasExplore,
+			"isJsSource": m.Source.IsJSBookSource(),
+		}
+		if hasExplore {
+			row["exploreKindsUrl"] = base + "/api/v1/explore/kinds?source=" + url.QueryEscape(m.ID)
+		}
+		out = append(out, row)
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "data": out})
+}
+
+func (s *Server) getExploreKindsCached(ctx context.Context, managed store.ManagedSource) ([]legado.ExploreKind, error) {
+	cacheKey := managed.ID + ":kinds"
+	if v, ok := s.Store.ExploreKindsCache.Get(cacheKey); ok {
+		s.Stats.RecordHit()
+		return v.([]legado.ExploreKind), nil
+	}
+	s.Stats.RecordMiss()
+	res, err := runner.RunTask(ctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.ExploreKind], error) {
+		return legado.ExecExploreKinds(session)
+	})
+	if err != nil {
+		return nil, err
+	}
+	kinds := res.Data
+	if kinds == nil {
+		kinds = []legado.ExploreKind{}
+	}
+	ttl := s.Cfg.Snapshot().CacheTTL.ExploreKinds
+	s.Store.ExploreKindsCache.Set(cacheKey, kinds, ttl)
+	return kinds, nil
+}
+
+func (s *Server) handleExploreKinds(w http.ResponseWriter, r *http.Request) {
+	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
+	if code != 0 {
+		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	kinds, err := s.getExploreKindsCached(r.Context(), managed)
+	if err != nil {
+		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "data": kinds})
+}
+
+func (s *Server) searchOne(ctx context.Context, base string, managed store.ManagedSource, q string, page int) ([]BookItem, error) {
+	cacheKey := fmt.Sprintf("%s:search:%d:%s", managed.ID, page, q)
+	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+		s.Stats.RecordHit()
+		return s.mapBookItems(base, managed, v.([]legado.SearchBook)), nil
+	}
+	s.Stats.RecordMiss()
+	res, err := runner.RunTask(ctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
+		return legado.ExecSearch(session, q, page)
+	})
+	if err != nil {
+		return nil, err
+	}
+	ttl := s.Cfg.Snapshot().CacheTTL.Search
+	s.Store.ResponseCache.Set(cacheKey, res.Data, ttl)
+	return s.mapBookItems(base, managed, res.Data), nil
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		q = strings.TrimSpace(r.URL.Query().Get("key"))
+	}
+	if q == "" {
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少搜索关键词 q"})
+		return
+	}
+	page := parsePageParam(r.URL.Query().Get("page"))
+	sourceParam := strings.TrimSpace(r.URL.Query().Get("source"))
+	base := s.resolveBaseURL(r)
+
+	if sourceParam == "" || strings.EqualFold(sourceParam, "all") {
+		allSources := s.Store.ListSources()
+		var targets []store.ManagedSource
+		for _, m := range allSources {
+			if m.Enabled && (strings.TrimSpace(m.Source.SearchURL) != "" || m.Source.IsJSBookSource()) {
+				targets = append(targets, m)
+			}
+		}
+		if len(targets) == 0 {
+			writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": "all", "q": q, "page": page, "data": []BookItem{}})
+			return
+		}
+		results := make([][]BookItem, len(targets))
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i, m := range targets {
+			wg.Add(1)
+			go func(idx int, ms store.ManagedSource) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if items, err := s.searchOne(r.Context(), base, ms, q, page); err == nil {
+					results[idx] = items
+				}
+			}(i, m)
+		}
+		wg.Wait()
+		merged := make([]BookItem, 0)
+		for _, chunk := range results {
+			merged = append(merged, chunk...)
+		}
+		writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": "all", "q": q, "page": page, "data": merged})
+		return
+	}
+
+	managed, code, msg := s.lookupEnabledSource(sourceParam)
+	if code != 0 {
+		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	items, err := s.searchOne(r.Context(), base, managed, q, page)
+	if err != nil {
+		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "q": q, "page": page, "data": items})
+}
+
+func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
+	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
+	if code != 0 {
+		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	exploreURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if exploreURL == "" {
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少发现分类 url 参数"})
+		return
+	}
+	page := parsePageParam(r.URL.Query().Get("page"))
+	base := s.resolveBaseURL(r)
+
+	cacheKey := fmt.Sprintf("%s:explore:%d:%s", managed.ID, page, exploreURL)
+	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+		s.Stats.RecordHit()
+		items := s.mapBookItems(base, managed, v.([]legado.SearchBook))
+		writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items})
+		return
+	}
+	s.Stats.RecordMiss()
+
+	res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
+		return legado.ExecExplore(session, exploreURL, page)
+	})
+	if err != nil {
+		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.Store.ResponseCache.Set(cacheKey, res.Data, s.Cfg.Snapshot().CacheTTL.Explore)
+	items := s.mapBookItems(base, managed, res.Data)
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items})
+}
+
+func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
+	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
+	if code != 0 {
+		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	ref := strings.TrimSpace(r.URL.Query().Get("ref"))
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+
+	var book legado.BookContext
+	if stored, ok := s.Store.Contexts.GetBook(managed.ID, ref, rawURL); ok {
+		book = stored.Book
+		if ref == "" {
+			ref = stored.Ref
+		}
+	} else if rawURL != "" {
+		book = legado.BookContext{
+			BookURL:    rawURL,
+			Origin:     managed.Source.BookSourceURL,
+			OriginName: managed.Source.BookSourceName,
+			Type:       managed.Source.BookType(),
+			Variable:   make(map[string]string),
+		}
+	} else {
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少书籍 ref 或 url 参数"})
+		return
+	}
+
+	base := s.resolveBaseURL(r)
+	cacheKey := managed.ID + ":book:" + book.BookURL
+	var updated legado.BookContext
+	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+		s.Stats.RecordHit()
+		updated = v.(legado.BookContext)
+	} else {
+		s.Stats.RecordMiss()
+		res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[legado.BookContext], error) {
+			return legado.ExecBookInfo(session, book)
+		})
+		if err != nil {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		updated = res.Data
+		s.Store.ResponseCache.Set(cacheKey, updated, s.Cfg.Snapshot().CacheTTL.Book)
+	}
+
+	ref = s.Store.Contexts.PutBook(managed.ID, updated)
+	tocURL := updated.TocURL
+	if tocURL == "" {
+		tocURL = updated.BookURL
+	}
+	detail := BookDetail{
+		SourceID:      managed.ID,
+		SourceName:    managed.Source.BookSourceName,
+		Ref:           ref,
+		BookURL:       updated.BookURL,
+		TocURL:        tocURL,
+		TocAPIURL:     s.buildTocAPIURL(base, managed.ID, ref, tocURL),
+		Name:          updated.Name,
+		Author:        updated.Author,
+		Kind:          updated.Kind,
+		Intro:         updated.Intro,
+		CoverURL:      updated.CoverURL,
+		CoverProxyURL: s.buildCoverProxyURL(base, managed.ID, updated.CoverURL),
+		LastChapter:   updated.LatestChapterTitle,
+		WordCount:     updated.WordCount,
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "data": detail})
+}
+
+func (s *Server) handleToc(w http.ResponseWriter, r *http.Request) {
+	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
+	if code != 0 {
+		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	ref := strings.TrimSpace(r.URL.Query().Get("ref"))
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+
+	var book legado.BookContext
+	if stored, ok := s.Store.Contexts.GetBook(managed.ID, ref, rawURL); ok {
+		book = stored.Book
+		ref = stored.Ref
+		if rawURL != "" && book.TocURL == "" {
+			book.TocURL = rawURL
+		}
+	} else if rawURL != "" {
+		book = legado.BookContext{
+			BookURL:    rawURL,
+			TocURL:     rawURL,
+			Origin:     managed.Source.BookSourceURL,
+			OriginName: managed.Source.BookSourceName,
+			Type:       managed.Source.BookType(),
+			Variable:   make(map[string]string),
+		}
+		ref = s.Store.Contexts.PutBook(managed.ID, book)
+	} else {
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少目录 ref 或 url 参数"})
+		return
+	}
+
+	tocTarget := book.TocURL
+	if tocTarget == "" {
+		tocTarget = book.BookURL
+	}
+	cacheKey := managed.ID + ":toc:" + tocTarget
+	var chapters []legado.SourceChapter
+	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+		s.Stats.RecordHit()
+		chapters = v.([]legado.SourceChapter)
+	} else {
+		s.Stats.RecordMiss()
+		res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SourceChapter], error) {
+			return legado.ExecChapterList(session, book)
+		})
+		if err != nil {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		chapters = res.Data
+		s.Store.ResponseCache.Set(cacheKey, chapters, s.Cfg.Snapshot().CacheTTL.Toc)
+	}
+
+	base := s.resolveBaseURL(r)
+	out := make([]ChapterItem, 0, len(chapters))
+	for _, ch := range chapters {
+		chRef := s.Store.Contexts.PutChapter(managed.ID, ch, ref)
+		out = append(out, ChapterItem{
+			Index:         ch.Index,
+			Ref:           chRef,
+			Title:         ch.Title,
+			URL:           ch.URL,
+			ContentAPIURL: s.buildContentAPIURL(base, managed.ID, chRef, ref, ch.URL),
+			IsVolume:      ch.IsVolume,
+			IsVip:         ch.IsVip,
+		})
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "data": out})
+}
+
+func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
+	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
+	if code != 0 {
+		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	chRef := strings.TrimSpace(r.URL.Query().Get("ref"))
+	bookRef := strings.TrimSpace(r.URL.Query().Get("bookRef"))
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	nextURL := strings.TrimSpace(r.URL.Query().Get("next"))
+
+	var chapter legado.SourceChapter
+	if storedCh, ok := s.Store.Contexts.GetChapter(managed.ID, chRef, rawURL, ""); ok {
+		chapter = storedCh.Chapter
+		if bookRef == "" {
+			bookRef = storedCh.BookRef
+		}
+	} else if rawURL != "" {
+		chapter = legado.SourceChapter{
+			URL:      rawURL,
+			BaseURL:  managed.Source.BookSourceURL,
+			Variable: make(map[string]string),
+		}
+	} else {
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少章节 ref 或 url 参数"})
+		return
+	}
+
+	var book legado.BookContext
+	if storedBook, ok := s.Store.Contexts.GetBook(managed.ID, bookRef, chapter.BookURL); ok {
+		book = storedBook.Book
+	} else {
+		book = legado.BookContext{
+			BookURL:    chapter.BookURL,
+			Origin:     managed.Source.BookSourceURL,
+			OriginName: managed.Source.BookSourceName,
+			Type:       managed.Source.BookType(),
+			Variable:   make(map[string]string),
+		}
+	}
+
+	cacheKey := managed.ID + ":content:" + chapter.URL
+	var text string
+	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+		s.Stats.RecordHit()
+		text = v.(string)
+	} else {
+		s.Stats.RecordMiss()
+		res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[string], error) {
+			return legado.ExecContent(session, book, chapter, nextURL)
+		})
+		if err != nil {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		text = res.Data
+		s.Store.ResponseCache.Set(cacheKey, text, s.Cfg.Snapshot().CacheTTL.Content)
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"source": managed.ID,
+		"data": map[string]any{
+			"title":   chapter.Title,
+			"url":     chapter.URL,
+			"content": text,
+		},
+	})
+}
+
+func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
+	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
+	if code != 0 {
+		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	assetURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if assetURL == "" {
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 url 参数"})
+		return
+	}
+
+	headers := map[string]string{
+		"User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+		"Referer":    managed.Source.BookSourceURL,
+	}
+	snap := s.Store.GetSourceState(managed.ID)
+	jar := legado.NewMemoryCookieJar(snap.Cookies)
+	if ck := jar.GetCookie(assetURL); ck != "" {
+		headers["Cookie"] = ck
+	}
+
+	resp, err := netx.Fetch(r.Context(), netx.Request{
+		URL:             assetURL,
+		Method:          http.MethodGet,
+		Headers:         headers,
+		FollowRedirects: true,
+	}, s.Runner.SSRFPolicy())
+	if err != nil {
+		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(resp.Headers["content-type"]))
+	if ct == "" {
+		ct = http.DetectContentType(resp.Body)
+	}
+	if !strings.HasPrefix(ct, "image/") && !strings.HasPrefix(ct, "application/octet-stream") {
+		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上游资源非图片类型: " + ct})
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(resp.Status)
+	_, _ = w.Write(resp.Body)
+}
+
+func isQueryTrue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleLegadoSource(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	singleID := strings.TrimSpace(q.Get("source"))
+	includeAgg := isQueryTrue(q.Get("aggregate"))
+	aggOnly := isQueryTrue(q.Get("aggregateOnly"))
+	proxyCover := isQueryTrue(q.Get("proxyCover"))
+	includeKey := isQueryTrue(q.Get("includeKey"))
+
+	var targets []store.ManagedSource
+	if singleID != "" {
+		m, code, msg := s.lookupEnabledSource(singleID)
+		if code != 0 {
+			writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+			return
+		}
+		targets = []store.ManagedSource{m}
+	} else {
+		for _, m := range s.Store.ListSources() {
+			if m.Enabled {
+				targets = append(targets, m)
+			}
+		}
+	}
+
+	kindsBySource := make(map[string][]legado.ExploreKind, len(targets))
+	inputs := make([]legado.ThinSourceInput, 0, len(targets))
+	for _, m := range targets {
+		inputs = append(inputs, legado.ThinSourceInput{
+			ID:      m.ID,
+			Source:  m.Source,
+			Enabled: m.Enabled,
+		})
+		if strings.TrimSpace(m.Source.ExploreURL) != "" {
+			if kinds, err := s.getExploreKindsCached(r.Context(), m); err == nil && len(kinds) > 0 {
+				kindsBySource[m.ID] = kinds
+			}
+		}
+	}
+
+	clientKey := ""
+	if includeKey {
+		set := s.Cfg.Snapshot()
+		if set.RequireClientAuth {
+			clientKey = set.ClientAPIKey
+		}
+	}
+
+	thin := legado.BuildThinBookSourceList(inputs, legado.ThinSourceOptions{
+		BaseURL:              s.resolveBaseURL(r),
+		ClientAPIKey:         clientKey,
+		ProxyCover:           proxyCover,
+		ExploreKindsBySource: kindsBySource,
+		IncludeAggregate:     includeAgg,
+		AggregateOnly:        aggOnly,
+	})
+	writeAPIJSON(w, http.StatusOK, thin)
+}

@@ -1,0 +1,706 @@
+package tests
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
+
+	"github.com/jackma15115/relay-legado/internal/admin"
+	"github.com/jackma15115/relay-legado/internal/api"
+	"github.com/jackma15115/relay-legado/internal/config"
+	"github.com/jackma15115/relay-legado/internal/legado"
+	"github.com/jackma15115/relay-legado/internal/netx"
+)
+
+func toGBK(t *testing.T, s string) []byte {
+	t.Helper()
+	b, _, err := transform.Bytes(simplifiedchinese.GBK.NewEncoder(), []byte(s))
+	if err != nil {
+		t.Fatalf("gbk encode failed: %v", err)
+	}
+	return b
+}
+
+func encryptAESCBCBase64(t *testing.T, plaintext, key, iv string) string {
+	t.Helper()
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		t.Fatalf("aes cipher: %v", err)
+	}
+	raw := []byte(plaintext)
+	padLen := aes.BlockSize - (len(raw) % aes.BlockSize)
+	padded := append(raw, bytes.Repeat([]byte{byte(padLen)}, padLen)...)
+	out := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, []byte(iv)).CryptBlocks(out, padded)
+	return base64.StdEncoding.EncodeToString(out)
+}
+
+func newTestRelayServer(t *testing.T, dataDir string, execTimeout time.Duration) (*httptest.Server, *api.Server) {
+	t.Helper()
+	allowPriv := true
+	zero := int64(0)
+	if execTimeout <= 0 {
+		execTimeout = 10 * time.Second
+	}
+	cfg := config.Load(&config.Options{
+		DataDir:           dataDir,
+		AdminToken:        "test-admin-secret-token",
+		CORSOrigins:       `https://reader.example.com, /^https:\/\/preview-[a-z0-9]+\.pages\.dev$/`,
+		AllowPrivateNets:  &allowPriv,
+		DefaultIntervalMS: &zero,
+		ExecTimeout:       execTimeout,
+	})
+	srv := api.NewServer(cfg)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return ts, srv
+}
+
+func adminLoginCookie(t *testing.T, baseURL, token string) *http.Cookie {
+	t.Helper()
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	form := url.Values{"token": {token}}
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/admin/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", baseURL)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("admin login request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("expected 303 on admin login, got %d", resp.StatusCode)
+	}
+	for _, c := range resp.Cookies() {
+		if c.Name == admin.CookieName {
+			return c
+		}
+	}
+	t.Fatalf("missing %s cookie after login", admin.CookieName)
+	return nil
+}
+
+func adminJSON(t *testing.T, baseURL string, cookie *http.Cookie, method, path string, body any) (*http.Response, map[string]any) {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		reader = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, baseURL+path, reader)
+	req.Header.Set("Origin", baseURL)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("admin api %s %s failed: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return resp, out
+}
+
+func getJSON(t *testing.T, rawURL string, headers map[string]string) (*http.Response, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", rawURL, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return resp, out
+}
+
+func TestAdminSecurityAndCORS(t *testing.T) {
+	ts, _ := newTestRelayServer(t, t.TempDir(), 0)
+
+	// 1. 未登录访问管理接口应返回 401 且绝无 CORS 头
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/admin/api/overview", nil)
+	req.Header.Set("Origin", "https://reader.example.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("admin endpoint must NEVER return CORS header, got %q", got)
+	}
+
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	// 2. 跨站 Origin 发起写操作必须被 CSRF 拦截（403）
+	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/admin/api/cache/clear", strings.NewReader(`{}`))
+	csrfReq.AddCookie(cookie)
+	csrfReq.Header.Set("Origin", "https://evil.example.net")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin CSRF, got %d", csrfResp.StatusCode)
+	}
+
+	// 3. 公开 API 应正确匹配 RE2 正则 CORS 与拒绝非法源
+	preOK, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/sources", nil)
+	preOK.Header.Set("Origin", "https://preview-abc123.pages.dev")
+	r1, err := http.DefaultClient.Do(preOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusNoContent || r1.Header.Get("Access-Control-Allow-Origin") != "https://preview-abc123.pages.dev" {
+		t.Fatalf("expected RE2 CORS match, status=%d acao=%q", r1.StatusCode, r1.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	preDeny, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/sources", nil)
+	preDeny.Header.Set("Origin", "https://not-allowed.example.com")
+	r2, err := http.DefaultClient.Do(preDeny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed preflight origin, got %d", r2.StatusCode)
+	}
+
+	// 4. 提交非法 CORS 正则应返回 400
+	badResp, _ := adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/settings", map[string]any{
+		"corsOrigins": "/[unclosed/",
+	})
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid CORS regex, got %d", badResp.StatusCode)
+	}
+}
+
+func TestHTMLGBKCookieLoginAndRestartPersistence(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			_ = r.ParseForm()
+			if r.FormValue("user") == "alice" && r.FormValue("pass") == "pw123" {
+				http.SetCookie(w, &http.Cookie{Name: "sid", Value: "gbk-session-ok", Path: "/"})
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("OK"))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/search":
+			w.Header().Set("Content-Type", "text/html; charset=gbk")
+			html := `<html><body><div class="item"><a class="title" href="/book/100">青云志</a><span class="author">测试作者</span></div></body></html>`
+			_, _ = w.Write(toGBK(t, html))
+		case "/book/100":
+			w.Header().Set("Content-Type", "text/html; charset=gbk")
+			html := `<html><body><h1>青云志</h1><div class="intro">一部用于验证 GBK 与 Cookie 持久化的样本小说。</div><a class="toc" href="/toc/100">目录</a></body></html>`
+			_, _ = w.Write(toGBK(t, html))
+		case "/toc/100":
+			w.Header().Set("Content-Type", "text/html; charset=gbk")
+			html := `<html><body><ul id="list"><li><a href="/ch/1">第一章 初入山门</a></li></ul></body></html>`
+			_, _ = w.Write(toGBK(t, html))
+		case "/ch/1":
+			ck, err := r.Cookie("sid")
+			if err != nil || ck.Value != "gbk-session-ok" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("need login"))
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=gbk")
+			html := `<html><body><div id="content"><p>山风拂面，星河万里。</p><p>登录态已成功跨重启复用。</p></div></body></html>`
+			_, _ = w.Write(toGBK(t, html))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	ts1, _ := newTestRelayServer(t, dataDir, 0)
+	cookie1 := adminLoginCookie(t, ts1.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "GBK 站点样本",
+		"loginUrl": `@js:
+function login() {
+  var body = "user=" + result.get("user") + "&pass=" + result.get("pass");
+  java.post(source.getKey() + "/login", body, {"Content-Type": "application/x-www-form-urlencoded"});
+  java.log("logged in");
+}`,
+		"searchUrl": upstream.URL + `/search?q={{key}},{"charset":"gbk"}`,
+		"ruleSearch": map[string]any{
+			"bookList": ".item",
+			"name":     ".title@text",
+			"author":   ".author@text",
+			"bookUrl":  ".title@href",
+		},
+		"ruleBookInfo": map[string]any{
+			"name":   "h1@text",
+			"intro":  ".intro@text",
+			"tocUrl": ".toc@href",
+		},
+		"ruleToc": map[string]any{
+			"chapterList": "#list li a",
+			"chapterName": "@text",
+			"chapterUrl":  "@href",
+		},
+		"ruleContent": map[string]any{
+			"content": "#content@html",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts1.URL, cookie1, http.MethodPost, "/admin/api/sources/import", map[string]any{
+		"text": string(rawSrc),
+	})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d %v", impResp.StatusCode, impBody)
+	}
+	summary := impBody["summary"].(map[string]any)
+	sourceID := summary["ids"].([]any)[0].(string)
+
+	// 在 ts1 上执行登录脚本，持久化 Cookie 到 source-state/<id>.json
+	loginResp, loginBody := adminJSON(t, ts1.URL, cookie1, http.MethodPost, "/admin/api/sources/"+sourceID+"/login", map[string]any{
+		"mode": "v1-login",
+		"form": map[string]string{"user": "alice", "pass": "pw123"},
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("source login failed: %d %v", loginResp.StatusCode, loginBody)
+	}
+	ts1.Close()
+
+	// 模拟进程重启：用同一 dataDir 启动全新 Relay 实例，不再重新登录，直接全链路联调
+	ts2, _ := newTestRelayServer(t, dataDir, 0)
+	cookie2 := adminLoginCookie(t, ts2.URL, "test-admin-secret-token")
+
+	dbgResp, dbgBody := adminJSON(t, ts2.URL, cookie2, http.MethodPost, "/admin/api/sources/"+sourceID+"/debug", map[string]any{
+		"key": "青云",
+	})
+	if dbgResp.StatusCode != http.StatusOK || dbgBody["ok"] != true {
+		t.Fatalf("expected persisted cookie debug pass after restart, got %d %v", dbgResp.StatusCode, dbgBody)
+	}
+}
+
+func TestEncryptedJSONWithJSLibDeviceIDAndThinSourceRoundTrip(t *testing.T) {
+	const aesKey = "0123456789abcdef"
+	const aesIV = "fedcba9876543210"
+	var seenDeviceID string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenDeviceID = r.Header.Get("X-Device-Id")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/api/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"id":     "bk-42",
+					"title":  "星际加密档案",
+					"author": "宇航员",
+					"token":  "book-var-xyz",
+				}},
+			})
+		case "/api/book":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"title": "星际加密档案",
+				"intro": "来自加密上游 JSON 接口。",
+				"toc":   "/api/toc?id=bk-42",
+			})
+		case "/api/toc":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"chapters": []map[string]any{{
+					"cid":   "ch-1",
+					"title": "第 1 章 密码本",
+					"sig":   "chap-sig-99",
+				}},
+			})
+		case "/api/content":
+			if r.URL.Query().Get("bvar") != "book-var-xyz" || r.URL.Query().Get("cvar") != "chap-sig-99" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"missing variables"}`))
+				return
+			}
+			enc := encryptAESCBCBase64(t, "解密后的正文内容：Hello Legado Go Engine!", aesKey, aesIV)
+			_ = json.NewEncoder(w).Encode(map[string]any{"cipher": enc})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	ts, srv := newTestRelayServer(t, t.TempDir(), 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "加密 JSON 样本源",
+		"jsLib":          `function decryptChapter(b64) { return java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "` + aesKey + `", "` + aesIV + `").decryptStr(b64); }`,
+		"header":         `@js:JSON.stringify({"X-Device-Id": java.deviceID()})`,
+		"exploreUrl":     `推荐::/api/search?q=hot`,
+		"searchUrl":      upstream.URL + `/api/search?q={{key}}`,
+		"ruleSearch": map[string]any{
+			"bookList": "$.items[*]",
+			"name":     "$.title",
+			"author":   "$.author",
+			"bookUrl":  `@js:book.putVariable("bv", result.token); "/api/book?id=" + result.id`,
+		},
+		"ruleBookInfo": map[string]any{
+			"name":   "$.title",
+			"intro":  "$.intro",
+			"tocUrl": "$.toc",
+		},
+		"ruleToc": map[string]any{
+			"chapterList": "$.chapters[*]",
+			"chapterName": "$.title",
+			"chapterUrl":  `@js:chapter.putVariable("cv", result.sig); "/api/content?cid=" + result.cid + "&bvar=" + book.getVariable("bv") + "&cvar=" + chapter.getVariable("cv")`,
+		},
+		"ruleContent": map[string]any{
+			"content": "$.cipher\n@js:decryptChapter(result)",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, _ := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d", impResp.StatusCode)
+	}
+
+	// 1. 拉取 Relay 生成的零 JS 薄书源 JSON，并用 legado 执行器直接执行整个阅读闭环！
+	thinResp, err := http.Get(ts.URL + "/api/v1/legado-source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer thinResp.Body.Close()
+	var thinSources []legado.BookSource
+	if err := json.NewDecoder(thinResp.Body).Decode(&thinSources); err != nil {
+		t.Fatalf("decode thin sources: %v", err)
+	}
+	if len(thinSources) != 1 {
+		t.Fatalf("expected 1 thin source, got %d", len(thinSources))
+	}
+	thin := thinSources[0]
+	if strings.Contains(thin.RuleContent.Content, "@js:") || thin.JSLib != "" || thin.MainJS != "" {
+		t.Fatalf("thin book source must be 100%% zero-JS")
+	}
+
+	policy := netx.SSRFPolicy{AllowPrivateNets: true, DefaultTimeout: 10 * time.Second, MaxResponseBytes: 4 << 20}
+	fetcher := func(ctx context.Context, req netx.Request) (*netx.Response, error) {
+		return netx.Fetch(ctx, req, policy)
+	}
+	session := legado.NewJSSession(
+		context.Background(), 10*time.Second, thin,
+		legado.NewMemoryCookieJar(nil), legado.NewMemoryKVStore(nil), "client-dev", fetcher,
+	)
+
+	sRes, err := legado.ExecSearch(session, "星际", 1)
+	if err != nil || len(sRes.Data) != 1 {
+		t.Fatalf("thin search failed: err=%v data=%+v", err, sRes)
+	}
+	if seenDeviceID != srv.Cfg.Snapshot().DeviceID || len(seenDeviceID) != 16 {
+		t.Fatalf("expected persisted 16-hex deviceId header, got %q", seenDeviceID)
+	}
+
+	bCtx := legado.BookContext{BookURL: sRes.Data[0].BookURL, Origin: thin.BookSourceURL}
+	bRes, err := legado.ExecBookInfo(session, bCtx)
+	if err != nil || bRes.Data.TocURL == "" {
+		t.Fatalf("thin bookInfo failed: err=%v", err)
+	}
+	tRes, err := legado.ExecChapterList(session, bRes.Data)
+	if err != nil || len(tRes.Data) != 1 {
+		t.Fatalf("thin toc failed: err=%v", err)
+	}
+	cRes, err := legado.ExecContent(session, bRes.Data, tRes.Data[0], "")
+	if err != nil || !strings.Contains(cRes.Data, "Hello Legado Go Engine!") {
+		t.Fatalf("thin content decryption failed: err=%v res=%+v", err, cRes)
+	}
+}
+
+func TestPureJSSourceClientAuthAndInfiniteLoopTimeout(t *testing.T) {
+	ts, _ := newTestRelayServer(t, t.TempDir(), 400*time.Millisecond)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	// 1. 导入纯 JS 书源（mainJs）与死循环书源
+	jsSrc := map[string]any{
+		"bookSourceUrl":  "js://demo-pure-js",
+		"bookSourceName": "纯 JS 书源",
+		"mainJs": `
+function search(key, page) {
+  return [{ name: "JS书-" + key, author: "脚本作者", bookUrl: "js://demo-pure-js/b1" }];
+}
+function getBookInfo(book) {
+  return { name: book.name, author: book.author, intro: "JS 简介", tocUrl: "js://demo-pure-js/toc1" };
+}
+function getChapterList(book) {
+  return [{ title: "JS 第一章", url: "js://demo-pure-js/c1" }];
+}
+function getContent(book, chapter) {
+  return "JS 生成正文：" + chapter.title;
+}`,
+	}
+	loopSrc := map[string]any{
+		"bookSourceUrl":  "js://infinite-loop",
+		"bookSourceName": "超时中断测试源",
+		"mainJs":         `function search(key, page) { while (true) {} }`,
+	}
+	raw, _ := json.Marshal([]any{jsSrc, loopSrc})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(raw)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d", impResp.StatusCode)
+	}
+	ids := impBody["summary"].(map[string]any)["ids"].([]any)
+	jsID := ids[0].(string)
+	loopID := ids[1].(string)
+
+	// 2. 开启下游客户端 API Key 鉴权
+	setResp, _ := adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/settings", map[string]any{
+		"requireClientAuth": true,
+		"clientApiKey":      "client-secret-key-999",
+	})
+	if setResp.StatusCode != http.StatusOK {
+		t.Fatalf("enable client auth failed: %d", setResp.StatusCode)
+	}
+
+	// 未携带 Key 应返回 401
+	unauthResp, _ := getJSON(t, ts.URL+"/api/v1/search?source="+jsID+"&q=测试", nil)
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without client key, got %d", unauthResp.StatusCode)
+	}
+
+	// 携带 Bearer Key 应成功跑通纯 JS 书源搜索
+	okResp, okBody := getJSON(t, ts.URL+"/api/v1/search?source="+jsID+"&q=星辰", map[string]string{
+		"Authorization": "Bearer client-secret-key-999",
+	})
+	if okResp.StatusCode != http.StatusOK || okBody["ok"] != true {
+		t.Fatalf("expected 200 for authed JS source search, got %d %v", okResp.StatusCode, okBody)
+	}
+	items := okBody["data"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["name"] != "JS书-星辰" {
+		t.Fatalf("unexpected JS search result: %+v", items)
+	}
+
+	// 3. 死循环脚本必须在 ExecTimeout 内被 goja.Interrupt 强制终止
+	start := time.Now()
+	loopResp, _ := getJSON(t, ts.URL+"/api/v1/search?source="+loopID+"&q=hang", map[string]string{
+		"X-API-Key": "client-secret-key-999",
+	})
+	elapsed := time.Since(start)
+	if loopResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on infinite loop timeout, got %d", loopResp.StatusCode)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("infinite loop was not interrupted promptly: took %v", elapsed)
+	}
+}
+
+func encryptAESGCMBase64(t *testing.T, plaintext, key string, iv []byte) (dataB64, ivB64, tagB64 string) {
+	t.Helper()
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		t.Fatalf("aes cipher: %v", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("gcm: %v", err)
+	}
+	sealed := gcm.Seal(nil, iv, []byte(plaintext), nil)
+	ct := sealed[:len(sealed)-16]
+	tag := sealed[len(sealed)-16:]
+	return base64.StdEncoding.EncodeToString(ct),
+		base64.StdEncoding.EncodeToString(iv),
+		base64.StdEncoding.EncodeToString(tag)
+}
+
+func TestAdvancedLegadoFeaturesAndInteractiveBrowserAwait(t *testing.T) {
+	const gcmKey = "0123456789abcdef0123456789abcdef" // 32 bytes AES-256
+	iv := []byte("1234567890ab")                      // 12 bytes nonce
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cookies":
+			http.SetCookie(w, &http.Cookie{Name: "a", Value: "1", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "b", Value: "2", Path: "/"})
+			_, _ = w.Write([]byte("ok"))
+		case "/search":
+			dataB64, ivB64, tagB64 := encryptAESGCMBase64(t, `{"items":[{"id":"99","title":"GCM密文书","author":"密码学者"}]}`, gcmKey, iv)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"alg": "aes-256-gcm", "data": dataB64, "iv": ivB64, "tag": tagB64,
+			})
+		case "/detail":
+			raw, _ := io.ReadAll(r.Body)
+			var req map[string]any
+			_ = json.Unmarshal(raw, &req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"title":  "GCM密文书",
+					"author": "密码学者",
+					"intro":  "模式=" + req["mode"].(string),
+					"id":     req["id"],
+				},
+			})
+		case "/toc":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"cid": "c1", "title": "第一章 密文解密"}},
+			})
+		case "/content":
+			dataB64, ivB64, tagB64 := encryptAESGCMBase64(t, `{"content":"AES-GCM 正文解密成功！(本章完)"}`, gcmKey, iv)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"alg": "aes-256-gcm", "data": dataB64, "iv": ivB64, "tag": tagB64,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	ts, _ := newTestRelayServer(t, t.TempDir(), 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	jsLib := `
+function decryptGCM(payload) {
+  let obj = JSON.parse(payload);
+  if (!obj || obj.alg !== 'aes-256-gcm') return payload;
+  let C = Packages.javax.crypto.Cipher;
+  let K = Packages.javax.crypto.spec.SecretKeySpec;
+  let G = Packages.javax.crypto.spec.GCMParameterSpec;
+  let S = Packages.java.lang.String;
+  let A = Packages.java.util.Arrays;
+  let Sys = Packages.java.lang.System;
+  let keyBytes = new S("` + gcmKey + `").getBytes("UTF-8");
+  let ivBytes = java.base64DecodeToByteArray(obj.iv);
+  let tagBytes = java.base64DecodeToByteArray(obj.tag);
+  let dataBytes = java.base64DecodeToByteArray(obj.data);
+  let combined = A.copyOf(dataBytes, dataBytes.length + tagBytes.length);
+  Sys.arraycopy(tagBytes, 0, combined, dataBytes.length, tagBytes.length);
+  let cipher = C.getInstance("AES/GCM/NoPadding");
+  cipher.init(C.DECRYPT_MODE, new K(keyBytes, "AES"), new G(128, ivBytes));
+  return new S(cipher.doFinal(combined), "UTF-8").toString();
+}
+function openSubMenu() {
+  let html = '<html><body><div id="result-output">default</div></body></html>';
+  let res = java.startBrowserAwait('data:text/html;base64,' + java.base64Encode(html), '参数设置', false);
+  if (!res || !res.body()) { java.toast('已取消'); return; }
+  let m = res.body().match(/<div id="result-output"[^>]*>([^<]*)<\/div>/);
+  let picked = (m && m[1]) ? m[1].trim() : 'default';
+  source.setVariable(JSON.stringify({ mode: picked }));
+  java.refreshExplore();
+  java.toast('设置已更新: ' + picked);
+}
+function checkHeadersAndSleep() {
+  java.lang.Thread.sleep(5);
+  let r = java.get(source.getKey() + '/cookies', { 'User-Agent': java.getWebViewUA() });
+  let arr = r.headers('set-cookie').toArray();
+  java.toast('cookies=' + arr.length);
+}
+`
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "高级特性综合样本源",
+		"jsLib":          jsLib,
+		"loginUi":        `[{"name":"参数设置","type":"button","action":"openSubMenu()"},{"name":"检测头","type":"button","action":"checkHeadersAndSleep()"}]`,
+		"searchUrl":      upstream.URL + `/search?q={{key}}`,
+		"ruleSearch": map[string]any{
+			"bookList": "<js>result = decryptGCM(result);</js>\n$.items",
+			"name":     "$.title",
+			"author":   "$.author",
+			"bookUrl":  `<js>let u = java.base64Encode(JSON.stringify({id: result.id})); result = 'data:detailsUrl;base64,' + u + ',{"type":"hexmode"}';</js>`,
+		},
+		"ruleBookInfo": map[string]any{
+			"init":   `<js>let p = JSON.parse(java.hexDecodeToString(result)); let cfg = JSON.parse(source.getVariable() || '{"mode":"default"}'); p.mode = cfg.mode; result = java.ajax(source.getKey() + '/detail,' + JSON.stringify({method:'POST', body: JSON.stringify(p)}));</js>` + "\n$.data",
+			"name":   "$.title",
+			"author": "$.author",
+			"intro":  "$.intro",
+			"tocUrl": `<js>let u = java.base64Encode(JSON.stringify({id: result.id})); result = 'data:tocUrl;base64,' + u + ',{"type":"hexmode"}';</js>`,
+		},
+		"ruleToc": map[string]any{
+			"chapterList": `<js>let p = JSON.parse(java.hexDecodeToString(result)); result = java.ajax(source.getKey() + '/toc?id=' + p.id);</js>` + "\n$.data",
+			"chapterName": "$.title",
+			"chapterUrl":  `<js>let u = java.base64Encode(JSON.stringify({cid: result.cid})); result = 'data:contentUrl;base64,' + u + ',{"type":"hexmode"}';</js>`,
+		},
+		"ruleContent": map[string]any{
+			"content":      `<js>let p = JSON.parse(java.hexDecodeToString(result)); let dec = JSON.parse(decryptGCM(java.ajax(source.getKey() + '/content?cid=' + p.cid))); result = dec.content;</js>`,
+			"replaceRegex": `##\(本章完\)##`,
+		},
+	}
+
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d %v", impResp.StatusCode, impBody)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 测试 startBrowserAwait 交互式子菜单完整闭环
+	step1Resp, step1 := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/"+sourceID+"/login", map[string]any{
+		"mode":       "v1-action",
+		"actionCode": "openSubMenu()",
+	})
+	if step1Resp.StatusCode != http.StatusOK || step1["status"] != "browser_prompt" {
+		t.Fatalf("expected browser_prompt, got %d %v", step1Resp.StatusCode, step1)
+	}
+	ixID := step1["interactionId"].(string)
+	prompt := step1["prompt"].(map[string]any)
+	if prompt["isDataHtml"] != true || !strings.Contains(prompt["html"].(string), "result-output") {
+		t.Fatalf("unexpected prompt payload: %+v", prompt)
+	}
+
+	step2Resp, step2 := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/interactions/"+ixID+"/submit", map[string]any{
+		"html": `<html><body><div id="result-output">full-mode</div></body></html>`,
+	})
+	if step2Resp.StatusCode != http.StatusOK || step2["status"] != "done" {
+		t.Fatalf("expected done after submit, got %d %v", step2Resp.StatusCode, step2)
+	}
+	toasts := step2["toasts"].([]any)
+	if len(toasts) == 0 || !strings.Contains(toasts[0].(string), "full-mode") {
+		t.Fatalf("expected toast with full-mode, got %v", toasts)
+	}
+
+	// 2. 测试 res.headers('set-cookie').toArray() 与 java.lang.Thread.sleep
+	hdrResp, hdrBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/"+sourceID+"/login", map[string]any{
+		"mode":       "v1-action",
+		"actionCode": "checkHeadersAndSleep()",
+	})
+	if hdrResp.StatusCode != http.StatusOK || hdrBody["status"] != "done" {
+		t.Fatalf("checkHeadersAndSleep failed: %d %v", hdrResp.StatusCode, hdrBody)
+	}
+	if !strings.Contains(hdrBody["toasts"].([]any)[0].(string), "cookies=2") {
+		t.Fatalf("expected 2 set-cookie headers, got %v", hdrBody["toasts"])
+	}
+
+	// 3. 测试 4 步全链路：AES-GCM 解密 + data: hex 传递 + 刚才子菜单保存的 full-mode 变量 + replaceRegex
+	dbgResp, dbgBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/"+sourceID+"/debug", map[string]any{
+		"key": "测试",
+	})
+	if dbgResp.StatusCode != http.StatusOK || dbgBody["ok"] != true {
+		t.Fatalf("4-step debug failed: %d %v", dbgResp.StatusCode, dbgBody)
+	}
+	logsRaw, _ := json.Marshal(dbgBody["logs"])
+	if !strings.Contains(string(logsRaw), "AES-GCM 正文解密成功！") || strings.Contains(string(logsRaw), "(本章完)") {
+		t.Fatalf("expected decrypted and regex-cleaned content in debug logs, got %s", string(logsRaw))
+	}
+}

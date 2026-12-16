@@ -1,0 +1,21 @@
+# Build artifacts
+/bin/
+/relay
+/relay.exe
+*.out
+*.test
+
+# Runtime state & secrets
+/relay-data/
+/data/
+.env
+.env.*
+!.env.example
+*.tmp
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

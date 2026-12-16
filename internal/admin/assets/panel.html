@@ -1,0 +1,1250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>BookSource Relay · 管理面板</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --bg2: #0f1626;
+    --card: #131c2e;
+    --card-hi: #18233a;
+    --line: #24324d;
+    --text: #e6edf7;
+    --muted: #8ea0be;
+    --accent: #4f8cff;
+    --accent-hover: #3b78f0;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); min-height: 100%; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  a { color: #93c5fd; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(11, 16, 27, .92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .hdr-inner {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 12px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 { margin: 0; font-size: 17px; letter-spacing: .2px; }
+  .pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(79, 140, 255, .15);
+    border: 1px solid rgba(79, 140, 255, .35);
+    color: #93c5fd;
+  }
+  .pill.ok { background: rgba(52, 211, 153, .14); border-color: rgba(52, 211, 153, .35); color: #6ee7b7; }
+  .pill.warn { background: rgba(251, 191, 36, .14); border-color: rgba(251, 191, 36, .35); color: #fde68a; }
+  .pill.off { background: rgba(142, 160, 190, .12); border-color: rgba(142, 160, 190, .28); color: var(--muted); }
+  .hdr-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px; }
+
+  button {
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--card-hi);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  button:hover:not(:disabled) { background: #20304f; border-color: #364b73; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.danger { background: rgba(248, 113, 113, .14); border-color: rgba(248, 113, 113, .38); color: #fecaca; }
+  button.danger:hover:not(:disabled) { background: rgba(248, 113, 113, .24); }
+  button.sm { padding: 5px 10px; font-size: 12px; }
+
+  .tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 20px;
+  }
+  button.tab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 10px 16px;
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  button.tab:hover { background: rgba(255,255,255,.03); color: var(--text); }
+  button.tab.active {
+    color: #fff;
+    border-bottom-color: var(--accent);
+    background: transparent;
+  }
+
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  @media (max-width: 900px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 520px) {
+    .grid-4 { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px;
+    margin-bottom: 16px;
+  }
+  .card h2 {
+    margin: 0 0 12px;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .stat-k { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .stat-v { font-size: 24px; font-weight: 700; letter-spacing: .3px; }
+  .stat-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .spacer { flex: 1; }
+
+  input[type=text], input[type=password], input[type=number], input[type=url], textarea, select {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: #0c1220;
+    color: var(--text);
+    font-size: 13px;
+    outline: none;
+  }
+  input:focus, textarea:focus, select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(79, 140, 255, .18);
+  }
+  input.inline-input, select.inline-input {
+    width: auto;
+    min-width: 180px;
+  }
+  textarea { min-height: 110px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.5; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr:hover td { background: rgba(255,255,255,.02); }
+  .table-wrap { overflow-x: auto; }
+  .muted { color: var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .url-box {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    background: #0c1220;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .url-box code {
+    flex: 1;
+    overflow-x: auto;
+    white-space: nowrap;
+    font-size: 12px;
+    color: #bfdbfe;
+  }
+
+  .log-list {
+    max-height: 280px;
+    overflow-y: auto;
+    background: #0c1220;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .log-item { padding: 4px 0; border-bottom: 1px dashed rgba(36, 50, 77, .6); word-break: break-all; }
+  .log-item:last-child { border-bottom: 0; }
+  .log-t { color: var(--muted); margin-right: 8px; }
+  .log-k { display: inline-block; min-width: 48px; color: #93c5fd; }
+  .log-k.error { color: var(--danger); }
+
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 15, .74);
+    z-index: 50;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+  .modal-mask.open { display: flex; }
+  .modal {
+    width: 100%;
+    max-width: 680px;
+    max-height: 88vh;
+    overflow-y: auto;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.55);
+  }
+  .modal-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+    gap: 10px;
+  }
+  .modal-hd h3 { margin: 0; font-size: 16px; }
+  .modal-mask.top { z-index: 65; }
+  .modal.wide { max-width: 820px; }
+  .btn-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+    gap: 8px;
+    margin: 10px 0 12px;
+  }
+  .btn-grid button { width: 100%; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .toast-box {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: #0c172b;
+    border: 1px solid #284272;
+    color: #dbeafe;
+    font-size: 13px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  #legado-webview {
+    width: 100%;
+    height: 62vh;
+    min-height: 380px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #fff;
+  }
+
+  #toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 80;
+    background: #172542;
+    border: 1px solid #355084;
+    color: #fff;
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-size: 13px;
+    box-shadow: 0 12px 30px rgba(0,0,0,.45);
+    display: none;
+  }
+  #toast.err { background: #3b1720; border-color: #991b1b; color: #fecaca; }
+</style>
+</head>
+<body>
+<header>
+  <div class="hdr-inner">
+    <div class="brand">
+      <h1>BookSource Relay</h1>
+      <span class="pill">Go Engine</span>
+      <span id="hdr-auth-badge" class="pill off">检测中...</span>
+    </div>
+    <div class="hdr-actions">
+      <button class="sm" onclick="refreshAll()">刷新状态</button>
+      <button class="sm" onclick="clearAllCache()">清空缓存</button>
+      <form method="post" action="/admin/logout" style="margin:0">
+        <button type="submit" class="sm danger">退出登录</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="tabs">
+    <button class="tab active" data-tab="sources" onclick="switchTab('sources')">书源管理</button>
+    <button class="tab" data-tab="overview" onclick="switchTab('overview')">概览与接入</button>
+    <button class="tab" data-tab="settings" onclick="switchTab('settings')">运行设置</button>
+  </div>
+
+  <!-- Tab 1: 书源管理 -->
+  <section id="tab-sources" class="panel active">
+    <div class="card">
+      <div class="toolbar">
+        <input id="src-search" class="inline-input" type="text" placeholder="按名称 / 分组 / URL 筛选..." oninput="renderSources()"/>
+        <select id="src-filter" class="inline-input" onchange="renderSources()">
+          <option value="all">全部状态</option>
+          <option value="enabled">仅已启用</option>
+          <option value="disabled">仅已停用</option>
+        </select>
+        <div class="spacer"></div>
+        <button class="primary" onclick="openImportModal()">+ 导入书源</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>书源名称</th>
+              <th>能力</th>
+              <th>状态 / 凭据</th>
+              <th>限流间隔</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="sources-tbody">
+            <tr><td colspan="5" class="muted">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 2: 概览与接入 -->
+  <section id="tab-overview" class="panel">
+    <div class="grid-4">
+      <div class="card">
+        <div class="stat-k">托管书源</div>
+        <div class="stat-v" id="st-sources">-</div>
+        <div class="stat-sub" id="st-sources-sub">已启用 - 个</div>
+      </div>
+      <div class="card">
+        <div class="stat-k">累计 API 请求</div>
+        <div class="stat-v" id="st-requests">-</div>
+        <div class="stat-sub" id="st-uptime">运行时间 -</div>
+      </div>
+      <div class="card">
+        <div class="stat-k">缓存命中率</div>
+        <div class="stat-v" id="st-hitrate">-</div>
+        <div class="stat-sub" id="st-cache-size">响应缓存 - 条</div>
+      </div>
+      <div class="card">
+        <div class="stat-k">引擎执行</div>
+        <div class="stat-v" id="st-exec">-</div>
+        <div class="stat-sub" id="st-exec-err">失败 - 次</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>下游客户端快速接入（薄书源订阅）</span>
+        <span class="pill ok">零 JS · 通用兼容</span>
+      </h2>
+      <p class="hint" style="margin-top:0">可将下方薄书源地址直接导入静态 Web 阅读器的「从 Relay 导入」，或导入 Android Legado 的「网络导入」。</p>
+      <div class="field">
+        <label>标准薄书源列表（按托管书源逐一生成）</label>
+        <div class="url-box">
+          <code id="thin-url-std">-</code>
+          <button class="sm" onclick="copyText('thin-url-std')">复制</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>全源聚合薄书源（含单源 + 全源并发聚合）</label>
+        <div class="url-box">
+          <code id="thin-url-agg">-</code>
+          <button class="sm" onclick="copyText('thin-url-agg')">复制</button>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label>Web 静态阅读器构建期 <code>site.config.json</code> 示例片段</label>
+        <pre id="web-config-snippet" style="margin:0;padding:12px;background:#0c1220;border:1px solid var(--line);border-radius:8px;overflow:auto;font-size:12px;color:#cbd5e1"></pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>最近运行日志</span></h2>
+      <div id="events-box" class="log-list"><div class="muted">暂无日志</div></div>
+    </div>
+  </section>
+
+  <!-- Tab 3: 运行设置 -->
+  <section id="tab-settings" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2><span>访问控制与 CORS</span></h2>
+        <div class="field">
+          <label><input id="set-req-auth" type="checkbox" style="width:auto;margin-right:6px"/> 开启下游客户端 API Key 鉴权</label>
+          <div class="hint">开启后，调用 <code>/api/v1/*</code> 须携带 <code>Authorization: Bearer &lt;key&gt;</code>、<code>X-API-Key</code> 或 <code>?apiKey=</code>。</div>
+        </div>
+        <div class="field">
+          <label>客户端访问口令（Client API Key）</label>
+          <div class="row">
+            <input id="set-client-key" type="password" placeholder="留空表示保持当前值" style="flex:1"/>
+            <button type="button" class="sm" onclick="generateClientKey()">随机生成</button>
+          </div>
+          <div class="hint" id="set-client-key-status">状态：-</div>
+        </div>
+        <div class="field">
+          <label>允许的 CORS 源（逗号或换行分隔，支持 <code>*</code>、通配符、<code>/regex/</code>、<code>re:...</code>）</label>
+          <textarea id="set-cors" placeholder="例如：&#10;https://reader.example.com&#10;https://*.pages.dev&#10;/^http:\/\/localhost:\d+$/"></textarea>
+          <div class="hint">留空则不返回任何跨站 CORS 响应头。仅作用于 <code>/api/v1/*</code> 与 <code>/healthz</code>，管理面板永不开放跨站。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2><span>设备标识、限流与缓存 TTL</span></h2>
+        <div class="field">
+          <label>默认设备标识（<code>java.deviceID()</code>）</label>
+          <div class="row">
+            <input id="set-device-id" type="text" placeholder="留空保存将自动随机生成 16 位十六进制 ID" style="flex:1"/>
+            <button type="button" class="sm" onclick="document.getElementById('set-device-id').value=''">重置随机</button>
+          </div>
+          <div class="hint">模拟 Android <code>ANDROID_ID</code> 格式，首次启动自动生成并持久化到 <code>config.json</code>。</div>
+        </div>
+        <div class="field">
+          <label>默认每书源请求间隔（毫秒，0 ~ 60000）</label>
+          <input id="set-interval" type="number" min="0" max="60000"/>
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field"><label>发现分类 TTL (秒)</label><input id="ttl-kinds" type="number" min="0"/></div>
+          <div class="field"><label>搜索结果 TTL (秒)</label><input id="ttl-search" type="number" min="0"/></div>
+          <div class="field"><label>发现列表 TTL (秒)</label><input id="ttl-explore" type="number" min="0"/></div>
+          <div class="field"><label>书籍详情 TTL (秒)</label><input id="ttl-book" type="number" min="0"/></div>
+          <div class="field"><label>目录列表 TTL (秒)</label><input id="ttl-toc" type="number" min="0"/></div>
+          <div class="field"><label>章节正文 TTL (秒)</label><input id="ttl-content" type="number" min="0"/></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="row" style="justify-content:flex-end;margin-bottom:16px">
+      <button class="primary" onclick="saveSettings()">保存并立即生效</button>
+    </div>
+  </section>
+</main>
+
+<!-- 导入书源弹窗 -->
+<div id="modal-import" class="modal-mask">
+  <div class="modal">
+    <div class="modal-hd">
+      <h3>导入 Legado 书源</h3>
+      <button class="sm" onclick="closeModal('modal-import')">关闭</button>
+    </div>
+    <div class="field">
+      <label>从远程 URL 拉取（支持 JSON 书源或 sourceUrls 订阅）</label>
+      <input id="imp-url" type="url" placeholder="https://example.com/sources.json"/>
+    </div>
+    <div class="field">
+      <label>或直接粘贴书源 JSON / 纯 JS 书源脚本</label>
+      <textarea id="imp-text" style="min-height:170px" placeholder="粘贴单个书源 JSON、书源数组 [...] 或 mainJs 脚本..."></textarea>
+    </div>
+    <div class="field">
+      <label><input id="imp-overwrite" type="checkbox" checked style="width:auto;margin-right:6px"/> 覆盖相同 <code>bookSourceUrl</code> 的已有书源</label>
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button onclick="closeModal('modal-import')">取消</button>
+      <button class="primary" onclick="submitImport()">开始导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 书源登录与凭据弹窗 -->
+<div id="modal-login" class="modal-mask">
+  <div class="modal">
+    <div class="modal-hd">
+      <h3 id="login-title">书源登录与状态</h3>
+      <button class="sm" onclick="closeModal('modal-login')">关闭</button>
+    </div>
+    <div id="login-state-bar" class="hint" style="margin-bottom:12px"></div>
+    <div id="login-dynamic-ui"></div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:16px 0"/>
+    <h4 style="margin:0 0 10px;font-size:13px;color:var(--muted)">手动维护凭据 / 状态（所有书源通用）</h4>
+    <div class="grid-2" style="gap:10px">
+      <div class="field">
+        <label>Cookie 域名（如 example.com）</label>
+        <input id="man-ck-dom" type="text" placeholder="留空表示不修改 Cookie"/>
+      </div>
+      <div class="field">
+        <label>Cookie 值（留空将清除该域 Cookie）</label>
+        <input id="man-ck-val" type="text" placeholder="sid=xxx; token=yyy"/>
+      </div>
+    </div>
+    <div class="field">
+      <label>自定义登录头 JSON（<code>loginHeader</code>）</label>
+      <input id="man-login-hdr" type="text" placeholder='例如 {"Authorization":"Bearer ..."}'/>
+    </div>
+    <div class="field">
+      <label>书源变量（<code>source.getVariable()</code>）</label>
+      <input id="man-var" type="text" placeholder="留空不修改"/>
+    </div>
+    <div class="row" style="justify-content:space-between;margin-top:8px">
+      <button class="danger sm" onclick="clearSourceState()">清空该源全部登录态</button>
+      <button class="primary sm" onclick="saveManualState()">保存手动凭据</button>
+    </div>
+    <div id="login-toasts" class="toast-box" style="display:none"></div>
+    <div id="login-logs" class="log-list" style="margin-top:10px;display:none"></div>
+  </div>
+</div>
+
+<!-- Legado 交互式子菜单 / startBrowserAwait 弹窗 -->
+<div id="modal-browser" class="modal-mask top">
+  <div class="modal wide">
+    <div class="modal-hd">
+      <h3 id="browser-title">书源交互页面</h3>
+      <div class="row" style="gap:8px">
+        <button id="browser-cancel-btn" class="sm" onclick="cancelBrowserPrompt()">取消</button>
+        <button id="browser-done-btn" class="sm primary" onclick="submitBrowserPrompt()">✓ 完成并保存</button>
+      </div>
+    </div>
+    <div id="browser-iframe-wrap" style="display:none">
+      <div class="hint" style="margin:0 0 8px">在下方沙箱页面中完成选择后，点击右上角「✓ 完成并保存」即可回传给书源脚本。</div>
+      <iframe id="legado-webview" sandbox="allow-scripts allow-forms"></iframe>
+    </div>
+    <div id="browser-ext-wrap" style="display:none">
+      <div class="hint" style="margin:0 0 10px">该操作请求打开外部网页。你可以在新标签页中打开并完成操作；若需同步该站登录 Cookie，可在下方粘贴后点击「继续」。</div>
+      <div class="url-box" style="margin-bottom:12px">
+        <code id="browser-ext-url"></code>
+        <a id="browser-ext-link" href="#" target="_blank" rel="noopener noreferrer"><button type="button" class="sm primary">新标签页打开</button></a>
+      </div>
+      <div class="grid-2" style="gap:10px">
+        <div class="field">
+          <label>同步 Cookie 域名（可选）</label>
+          <input id="browser-ck-dom" type="text" placeholder="例如 example.com"/>
+        </div>
+        <div class="field">
+          <label>同步 Cookie 值（可选）</label>
+          <input id="browser-ck-val" type="text" placeholder="sessionid=..."/>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 书源联调弹窗 -->
+<div id="modal-debug" class="modal-mask">
+  <div class="modal">
+    <div class="modal-hd">
+      <h3 id="debug-title">书源全链路测试</h3>
+      <button class="sm" onclick="closeModal('modal-debug')">关闭</button>
+    </div>
+    <div class="row" style="margin-bottom:12px">
+      <input id="debug-key" type="text" placeholder="输入搜索关键词，例如：凡人" style="flex:1"/>
+      <button id="debug-run-btn" class="primary" onclick="runSourceDebug()">运行 4 步联调</button>
+    </div>
+    <div id="debug-logs" class="log-list"><div class="muted">点击运行后将依次验证：搜索 → 书籍详情 → 章节目录 → 章节正文。</div></div>
+  </div>
+</div>
+
+<!-- 书源配置/编辑弹窗 -->
+<div id="modal-edit" class="modal-mask">
+  <div class="modal">
+    <div class="modal-hd">
+      <h3 id="edit-title">编辑书源参数</h3>
+      <button class="sm" onclick="closeModal('modal-edit')">关闭</button>
+    </div>
+    <div class="grid-2" style="gap:10px">
+      <div class="field">
+        <label>单源限流间隔（ms，留空跟随全局）</label>
+        <input id="edit-interval" type="number" min="0" max="60000" placeholder="跟随全局"/>
+      </div>
+      <div class="field">
+        <label>单源设备标识覆盖（留空跟随全局）</label>
+        <input id="edit-device" type="text" placeholder="跟随全局"/>
+      </div>
+    </div>
+    <div class="field">
+      <label>原始 Legado 书源 JSON</label>
+      <textarea id="edit-json" style="min-height:240px"></textarea>
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button onclick="closeModal('modal-edit')">取消</button>
+      <button class="primary" onclick="submitEditSource()">保存修改</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+let STATE = { overview: null, sources: [], activeSourceId: null, interaction: null };
+
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = isErr ? 'err' : '';
+  el.style.display = 'block';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts || {}));
+  if (res.status === 401) {
+    location.href = '/admin/';
+    throw new Error('会话已失效，请重新登录');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || ('请求失败 (' + res.status + ')'));
+  }
+  return data;
+}
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function switchTab(name) {
+  document.querySelectorAll('button.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('section.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+}
+
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+async function refreshAll() {
+  try {
+    const [ov, srcs] = await Promise.all([
+      api('/admin/api/overview'),
+      api('/admin/api/sources')
+    ]);
+    STATE.overview = ov;
+    STATE.sources = srcs.sources || [];
+    renderOverview();
+    renderSources();
+    renderSettings();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function renderOverview() {
+  const ov = STATE.overview;
+  if (!ov) return;
+  const st = ov.stats || {};
+  document.getElementById('st-sources').textContent = ov.sourcesCount ?? 0;
+  document.getElementById('st-sources-sub').textContent = '已启用 ' + (ov.enabledCount ?? 0) + ' 个';
+  document.getElementById('st-requests').textContent = st.requests ?? 0;
+  document.getElementById('st-uptime').textContent = '已运行 ' + formatUptime(st.uptimeSec || 0);
+  document.getElementById('st-hitrate').textContent = (st.hitRate ?? 0) + '%';
+  document.getElementById('st-cache-size').textContent = '响应缓存 ' + ((ov.cacheSizes && ov.cacheSizes.response) || 0) + ' 条';
+  document.getElementById('st-exec').textContent = st.execCalls ?? 0;
+  document.getElementById('st-exec-err').textContent = '失败 ' + (st.execErrors ?? 0) + ' 次';
+
+  const authBadge = document.getElementById('hdr-auth-badge');
+  if (ov.settings && ov.settings.requireClientAuth) {
+    authBadge.textContent = 'API 鉴权已开启';
+    authBadge.className = 'pill ok';
+  } else {
+    authBadge.textContent = 'API 开放访问';
+    authBadge.className = 'pill warn';
+  }
+
+  const base = (ov.publicBaseUrl || location.origin).replace(/\/+$/, '');
+  const stdUrl = base + '/api/v1/legado-source';
+  const aggUrl = base + '/api/v1/legado-source?aggregate=1';
+  document.getElementById('thin-url-std').textContent = stdUrl;
+  document.getElementById('thin-url-agg').textContent = aggUrl;
+  document.getElementById('web-config-snippet').textContent = JSON.stringify({
+    relay: {
+      url: base,
+      apiKey: ov.settings && ov.settings.requireClientAuth ? '<your-client-api-key>' : '',
+      autoSync: true,
+      proxyCover: false
+    }
+  }, null, 2);
+
+  const evBox = document.getElementById('events-box');
+  const events = ov.events || [];
+  if (!events.length) {
+    evBox.innerHTML = '<div class="muted">暂无日志</div>';
+  } else {
+    evBox.innerHTML = events.map(ev =>
+      '<div class="log-item"><span class="log-t">' + esc(ev.at) + '</span>' +
+      '<span class="log-k ' + esc(ev.kind) + '">[' + esc(ev.kind) + ']</span> ' + esc(ev.message) + '</div>'
+    ).join('');
+  }
+}
+
+function formatUptime(sec) {
+  if (sec < 60) return sec + ' 秒';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分';
+  return Math.floor(sec / 3600) + ' 小时 ' + Math.floor((sec % 3600) / 60) + ' 分';
+}
+
+function renderSources() {
+  const kw = (document.getElementById('src-search').value || '').trim().toLowerCase();
+  const flt = document.getElementById('src-filter').value;
+  const tbody = document.getElementById('sources-tbody');
+  const list = STATE.sources.filter(item => {
+    if (flt === 'enabled' && !item.enabled) return false;
+    if (flt === 'disabled' && item.enabled) return false;
+    if (!kw) return true;
+    const hay = [item.bookSourceName, item.bookSourceGroup, item.bookSourceUrl, item.id].join(' ').toLowerCase();
+    return hay.includes(kw);
+  });
+
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无匹配的书源，请点击右上角「+ 导入书源」。</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = list.map(item => {
+    const caps = [];
+    if (item.hasSearch) caps.push('<span class="pill">搜索</span>');
+    if (item.hasExplore) caps.push('<span class="pill">发现</span>');
+    if (item.isJsSource) caps.push('<span class="pill warn">JS源</span>');
+    const st = item.state || {};
+    const credInfo = [];
+    if (st.cookieCount > 0) credInfo.push('Cookie:' + st.cookieCount);
+    if (st.hasLoginHeader) credInfo.push('Header');
+    if (st.hasUserInfo) credInfo.push('已登录');
+    const credText = credInfo.length ? credInfo.join(' · ') : '无状态';
+    const intervalText = item.minIntervalMs != null ? (item.minIntervalMs + ' ms') : '全局默认';
+    return '<tr>' +
+      '<td><div><strong>' + esc(item.bookSourceName) + '</strong> ' +
+        (item.bookSourceGroup ? '<span class="pill off">' + esc(item.bookSourceGroup) + '</span>' : '') +
+      '</div><div class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(item.bookSourceUrl) + '</div></td>' +
+      '<td><div class="row" style="gap:5px">' + (caps.join('') || '<span class="muted">-</span>') + '</div></td>' +
+      '<td><div>' + (item.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill off">停用</span>') + '</div>' +
+        '<div class="muted" style="font-size:12px;margin-top:3px">' + esc(credText) + '</div></td>' +
+      '<td class="mono">' + esc(intervalText) + '</td>' +
+      '<td><div class="row" style="gap:6px">' +
+        '<button class="sm" onclick="toggleSource(\'' + esc(item.id) + '\',' + (!item.enabled) + ')">' + (item.enabled ? '停用' : '启用') + '</button>' +
+        '<button class="sm" onclick="openLoginModal(\'' + esc(item.id) + '\')">登录/凭据</button>' +
+        '<button class="sm" onclick="openDebugModal(\'' + esc(item.id) + '\')">联调</button>' +
+        '<button class="sm" onclick="openEditModal(\'' + esc(item.id) + '\')">编辑</button>' +
+        '<button class="sm danger" onclick="deleteSource(\'' + esc(item.id) + '\')">删除</button>' +
+      '</div></td>' +
+    '</tr>';
+  }).join('');
+}
+
+function renderSettings() {
+  const s = STATE.overview && STATE.overview.settings;
+  if (!s) return;
+  document.getElementById('set-req-auth').checked = !!s.requireClientAuth;
+  document.getElementById('set-client-key').value = '';
+  document.getElementById('set-client-key-status').textContent = s.hasClientApiKey
+    ? ('状态：已设置（掩码：' + (s.clientApiKeyMasked || '****') + '）')
+    : '状态：未设置';
+  document.getElementById('set-cors').value = s.corsOrigins || '';
+  document.getElementById('set-device-id').value = s.deviceId || '';
+  document.getElementById('set-interval').value = s.defaultIntervalMs ?? 500;
+  const ttl = s.cacheTtl || {};
+  document.getElementById('ttl-kinds').value = ttl.exploreKinds ?? 3600;
+  document.getElementById('ttl-search').value = ttl.search ?? 600;
+  document.getElementById('ttl-explore').value = ttl.explore ?? 600;
+  document.getElementById('ttl-book').value = ttl.book ?? 3600;
+  document.getElementById('ttl-toc').value = ttl.toc ?? 1800;
+  document.getElementById('ttl-content').value = ttl.content ?? 21600;
+}
+
+function openImportModal() {
+  document.getElementById('imp-url').value = '';
+  document.getElementById('imp-text').value = '';
+  openModal('modal-import');
+}
+
+async function submitImport() {
+  const url = document.getElementById('imp-url').value.trim();
+  const text = document.getElementById('imp-text').value.trim();
+  const overwrite = document.getElementById('imp-overwrite').checked;
+  if (!url && !text) return toast('请提供远程 URL 或粘贴书源文本', true);
+  try {
+    const res = await api('/admin/api/sources/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, text, overwrite })
+    });
+    const sum = res.summary || {};
+    toast('导入完成：新增 ' + (sum.added || 0) + '，更新 ' + (sum.updated || 0) + '，跳过 ' + (sum.skipped || 0));
+    closeModal('modal-import');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleSource(id, enabled) {
+  try {
+    await api('/admin/api/sources/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    });
+    toast(enabled ? '书源已启用' : '书源已停用');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteSource(id) {
+  if (!confirm('确认删除该书源及其全部持久化 Cookie/状态？')) return;
+  try {
+    await api('/admin/api/sources/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('书源已删除');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+function openLoginModal(id) {
+  const item = STATE.sources.find(s => s.id === id);
+  if (!item) return;
+  STATE.activeSourceId = id;
+  document.getElementById('login-title').textContent = '登录与状态 · ' + item.bookSourceName;
+  const st = item.state || {};
+  document.getElementById('login-state-bar').textContent =
+    '当前状态：Cookie 域 ' + (st.cookieDomains && st.cookieDomains.length ? st.cookieDomains.join(', ') : '无') +
+    ' · KV 条目 ' + (st.kvCount || 0) + ' · LoginHeader: ' + (st.hasLoginHeader ? '已配置' : '无');
+  document.getElementById('man-ck-dom').value = '';
+  document.getElementById('man-ck-val').value = '';
+  document.getElementById('man-login-hdr').value = '';
+  document.getElementById('man-var').value = st.variable || '';
+  const logBox = document.getElementById('login-logs');
+  logBox.style.display = 'none';
+  logBox.innerHTML = '';
+  const toastBox = document.getElementById('login-toasts');
+  toastBox.style.display = 'none';
+  toastBox.textContent = '';
+
+  const dyn = document.getElementById('login-dynamic-ui');
+  const rows = item.loginUi || [];
+  if (rows.length > 0) {
+    let html = '<div id="login-form-fields">';
+    let inBtnGroup = false;
+    const closeBtns = () => { if (inBtnGroup) { html += '</div>'; inBtnGroup = false; } };
+    rows.forEach((r, idx) => {
+      const t = (r.type || 'text').toLowerCase();
+      if (t === 'button') {
+        if (!inBtnGroup) { html += '<div class="btn-grid">'; inBtnGroup = true; }
+        html += '<button type="button" class="sm" title="' + esc(r.name) + '" onclick="runLoginAction(' + idx + ')">' + esc(r.name) + '</button>';
+      } else {
+        closeBtns();
+        const inpType = t === 'password' ? 'password' : 'text';
+        const key = r.key || r.name;
+        html += '<div class="field"><label>' + esc(r.name) + '</label>' +
+          '<input data-login-key="' + esc(key) + '" type="' + inpType + '" placeholder="' + esc(r.hint || r.default || '') + '"/></div>';
+      }
+    });
+    closeBtns();
+    html += '</div><div class="row"><button type="button" class="primary sm" onclick="submitV1Login()">保存表单并执行 login()</button></div>';
+    dyn.innerHTML = html;
+  } else if (item.hasLoginUrl) {
+    dyn.innerHTML = '<div class="hint">该书源配置了 <code>loginUrl</code>，可直接触发登录函数或使用下方手动凭据。</div>' +
+      '<div class="row" style="margin-top:8px"><button type="button" class="primary sm" onclick="submitV1Login()">执行 login()</button></div>';
+  } else {
+    dyn.innerHTML = '<div class="hint">该书源未声明 <code>loginUi</code>，可直接使用下方手动 Cookie / Header / 变量面板。</div>';
+  }
+  openModal('modal-login');
+}
+
+function collectLoginForm() {
+  const form = {};
+  document.querySelectorAll('#login-form-fields [data-login-key]').forEach(el => {
+    form[el.getAttribute('data-login-key')] = el.value;
+  });
+  return form;
+}
+
+function showLoginOutput(res) {
+  const toasts = (res && res.toasts) || [];
+  const logs = (res && res.logs) || [];
+  const toastBox = document.getElementById('login-toasts');
+  if (toasts.length > 0) {
+    toastBox.style.display = 'block';
+    toastBox.textContent = toasts.join('\n\n');
+    toast(toasts[toasts.length - 1].split('\n')[0].slice(0, 80));
+  }
+  const box = document.getElementById('login-logs');
+  if (logs.length > 0) {
+    box.style.display = 'block';
+    box.innerHTML = logs.map(l => '<div class="log-item">' + esc(l.message) + '</div>').join('');
+  }
+}
+
+function injectDomCaptureBridge(rawHtml) {
+  const bridge = '<script>(function(){' +
+    'function send(cancelled){try{parent.postMessage({__legadoBrowserDone:true,cancelled:!!cancelled,html:document.documentElement.outerHTML},"*");}catch(e){}}' +
+    'window.close=function(){send(false);};' +
+    'window.addEventListener("message",function(e){if(e.data&&e.data.__legadoCaptureDom){send(false);}});' +
+  '})();<\/script>';
+  if (/<\/body>/i.test(rawHtml)) {
+    return rawHtml.replace(/<\/body>/i, () => bridge + '</body>');
+  }
+  return rawHtml + bridge;
+}
+
+function setLoginBusy(busy, label) {
+  document.querySelectorAll('#modal-login .btn-grid button, #login-dynamic-ui button').forEach(b => {
+    b.disabled = !!busy;
+  });
+  const toastBox = document.getElementById('login-toasts');
+  if (busy && label) {
+    toastBox.style.display = 'block';
+    toastBox.textContent = '⏳ 正在执行：' + label + '...';
+  }
+}
+
+function handleLoginActionResponse(res, fallbackMsg) {
+  if (res && res.status === 'browser_prompt' && res.interactionId && res.prompt) {
+    openBrowserPromptModal(res.interactionId, res.prompt);
+    return;
+  }
+  closeModal('modal-browser');
+  document.getElementById('legado-webview').srcdoc = '';
+  STATE.interaction = null;
+  showLoginOutput(res);
+  if (!res || !res.toasts || !res.toasts.length) {
+    toast(fallbackMsg || '执行完成');
+  }
+  refreshAll();
+}
+
+function openBrowserPromptModal(interactionId, prompt) {
+  STATE.interaction = { id: interactionId, prompt };
+  document.getElementById('browser-title').textContent = prompt.title || '书源交互页面';
+  const iframeWrap = document.getElementById('browser-iframe-wrap');
+  const extWrap = document.getElementById('browser-ext-wrap');
+  const doneBtn = document.getElementById('browser-done-btn');
+
+  if (prompt.isDataHtml) {
+    extWrap.style.display = 'none';
+    iframeWrap.style.display = 'block';
+    doneBtn.textContent = '✓ 完成并保存';
+    document.getElementById('legado-webview').srcdoc = injectDomCaptureBridge(prompt.html || '');
+  } else {
+    iframeWrap.style.display = 'none';
+    extWrap.style.display = 'block';
+    doneBtn.textContent = '✓ 已完成，继续';
+    document.getElementById('browser-ext-url').textContent = prompt.url || '';
+    document.getElementById('browser-ext-link').href = prompt.url || '#';
+    let host = '';
+    try { host = new URL(prompt.url).hostname; } catch (_) {}
+    document.getElementById('browser-ck-dom').value = host;
+    document.getElementById('browser-ck-val').value = '';
+  }
+  openModal('modal-browser');
+}
+
+async function postInteractionResult(payload) {
+  const ix = STATE.interaction;
+  if (!ix) return;
+  const doneBtn = document.getElementById('browser-done-btn');
+  const cancelBtn = document.getElementById('browser-cancel-btn');
+  doneBtn.disabled = true;
+  cancelBtn.disabled = true;
+  try {
+    const res = await api('/admin/api/interactions/' + encodeURIComponent(ix.id) + '/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    handleLoginActionResponse(res, payload.cancelled ? '已取消交互' : '已保存交互设置');
+  } catch (e) {
+    closeModal('modal-browser');
+    STATE.interaction = null;
+    toast(e.message, true);
+  } finally {
+    doneBtn.disabled = false;
+    cancelBtn.disabled = false;
+  }
+}
+
+function submitBrowserPrompt() {
+  const ix = STATE.interaction;
+  if (!ix) return;
+  if (ix.prompt && ix.prompt.isDataHtml) {
+    const frame = document.getElementById('legado-webview');
+    if (frame && frame.contentWindow) {
+      frame.contentWindow.postMessage({ __legadoCaptureDom: true }, '*');
+      return;
+    }
+    postInteractionResult({ html: ix.prompt.html || '', cancelled: false });
+    return;
+  }
+  postInteractionResult({
+    html: '',
+    cancelled: false,
+    cookieDomain: document.getElementById('browser-ck-dom').value.trim(),
+    cookieValue: document.getElementById('browser-ck-val').value.trim()
+  });
+}
+
+function cancelBrowserPrompt() {
+  postInteractionResult({ html: '', cancelled: true });
+}
+
+window.addEventListener('message', function (ev) {
+  if (!ev.data || !ev.data.__legadoBrowserDone) return;
+  const frame = document.getElementById('legado-webview');
+  if (!STATE.interaction || !frame || ev.source !== frame.contentWindow) return;
+  postInteractionResult({ html: String(ev.data.html || ''), cancelled: !!ev.data.cancelled });
+});
+
+async function submitV1Login() {
+  setLoginBusy(true, 'login()');
+  try {
+    const res = await api('/admin/api/sources/' + encodeURIComponent(STATE.activeSourceId) + '/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'v1-login', form: collectLoginForm() })
+    });
+    handleLoginActionResponse(res, '登录脚本执行完成');
+  } catch (e) { toast(e.message, true); }
+  finally { setLoginBusy(false); }
+}
+
+async function runLoginAction(idx) {
+  const item = STATE.sources.find(s => s.id === STATE.activeSourceId);
+  if (!item || !item.loginUi || !item.loginUi[idx]) return;
+  const actionCode = item.loginUi[idx].action || '';
+  if (!actionCode) return;
+  setLoginBusy(true, item.loginUi[idx].name || actionCode);
+  try {
+    const res = await api('/admin/api/sources/' + encodeURIComponent(STATE.activeSourceId) + '/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'v1-action', form: collectLoginForm(), actionCode })
+    });
+    handleLoginActionResponse(res, '按钮动作执行完成');
+  } catch (e) { toast(e.message, true); }
+  finally { setLoginBusy(false); }
+}
+
+async function saveManualState() {
+  const body = {};
+  const dom = document.getElementById('man-ck-dom').value.trim();
+  const ck = document.getElementById('man-ck-val').value;
+  const hdr = document.getElementById('man-login-hdr').value;
+  const vr = document.getElementById('man-var').value;
+  if (dom) { body.cookieDomain = dom; body.cookieValue = ck; }
+  if (hdr !== '') body.loginHeader = hdr;
+  if (vr !== '') body.variable = vr;
+  try {
+    await api('/admin/api/sources/' + encodeURIComponent(STATE.activeSourceId) + '/state', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    toast('凭据状态已保存');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function clearSourceState() {
+  if (!confirm('确认清空该书源的全部 Cookie 与 KV 登录态？')) return;
+  try {
+    await api('/admin/api/sources/' + encodeURIComponent(STATE.activeSourceId) + '/state', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clearState: true })
+    });
+    toast('已清空该书源状态');
+    refreshAll();
+    closeModal('modal-login');
+  } catch (e) { toast(e.message, true); }
+}
+
+function openDebugModal(id) {
+  const item = STATE.sources.find(s => s.id === id);
+  if (!item) return;
+  STATE.activeSourceId = id;
+  document.getElementById('debug-title').textContent = '全链路联调 · ' + item.bookSourceName;
+  document.getElementById('debug-key').value = (item.source && item.source.ruleSearch && item.source.ruleSearch.checkKeyWord) || '凡人';
+  document.getElementById('debug-logs').innerHTML = '<div class="muted">就绪，点击「运行 4 步联调」开始测试。</div>';
+  openModal('modal-debug');
+}
+
+async function runSourceDebug() {
+  const key = document.getElementById('debug-key').value.trim();
+  if (!key) return toast('请输入关键词', true);
+  const btn = document.getElementById('debug-run-btn');
+  const box = document.getElementById('debug-logs');
+  btn.disabled = true;
+  box.innerHTML = '<div class="muted">正在服务端执行搜索 → 详情 → 目录 → 正文...</div>';
+  try {
+    const res = await fetch('/admin/api/sources/' + encodeURIComponent(STATE.activeSourceId) + '/debug', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key })
+    });
+    const data = await res.json();
+    const logs = data.logs || [];
+    box.innerHTML = logs.map(l => '<div class="log-item">' + esc(l.message) + '</div>').join('') || '<div class="muted">无输出</div>';
+    if (data.ok) toast('全链路联调通过');
+    else toast('联调失败：' + (data.error || '未知错误'), true);
+    refreshAll();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openEditModal(id) {
+  const item = STATE.sources.find(s => s.id === id);
+  if (!item) return;
+  STATE.activeSourceId = id;
+  document.getElementById('edit-title').textContent = '编辑书源 · ' + item.bookSourceName;
+  document.getElementById('edit-interval').value = item.minIntervalMs != null ? item.minIntervalMs : '';
+  document.getElementById('edit-device').value = item.deviceId || '';
+  document.getElementById('edit-json').value = JSON.stringify(item.source || {}, null, 2);
+  openModal('modal-edit');
+}
+
+async function submitEditSource() {
+  let parsedSource = null;
+  try {
+    parsedSource = JSON.parse(document.getElementById('edit-json').value);
+  } catch (e) {
+    return toast('书源 JSON 语法错误：' + e.message, true);
+  }
+  const intStr = document.getElementById('edit-interval').value.trim();
+  const devStr = document.getElementById('edit-device').value.trim();
+  const payload = {
+    source: parsedSource,
+    clearInterval: intStr === '',
+    clearDevice: devStr === ''
+  };
+  if (intStr !== '') payload.minIntervalMs = parseInt(intStr, 10);
+  if (devStr !== '') payload.deviceId = devStr;
+  try {
+    await api('/admin/api/sources/' + encodeURIComponent(STATE.activeSourceId), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    toast('书源已保存');
+    closeModal('modal-edit');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function generateClientKey() {
+  try {
+    const res = await api('/admin/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ generateClientApiKey: true })
+    });
+    if (res.generatedClientApiKey) {
+      prompt('已生成并保存新的客户端 API Key，请妥善复制保存：', res.generatedClientApiKey);
+    }
+    toast('已生成新的客户端 API Key');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveSettings() {
+  const payload = {
+    requireClientAuth: document.getElementById('set-req-auth').checked,
+    corsOrigins: document.getElementById('set-cors').value,
+    deviceId: document.getElementById('set-device-id').value,
+    defaultIntervalMs: parseInt(document.getElementById('set-interval').value || '500', 10),
+    cacheTtl: {
+      exploreKinds: parseInt(document.getElementById('ttl-kinds').value || '0', 10),
+      search: parseInt(document.getElementById('ttl-search').value || '0', 10),
+      explore: parseInt(document.getElementById('ttl-explore').value || '0', 10),
+      book: parseInt(document.getElementById('ttl-book').value || '0', 10),
+      toc: parseInt(document.getElementById('ttl-toc').value || '0', 10),
+      content: parseInt(document.getElementById('ttl-content').value || '0', 10)
+    }
+  };
+  const keyVal = document.getElementById('set-client-key').value.trim();
+  if (keyVal) payload.clientApiKey = keyVal;
+  try {
+    await api('/admin/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    toast('运行设置已保存');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function clearAllCache() {
+  try {
+    await api('/admin/api/cache/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    toast('缓存已清空');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function copyText(id) {
+  const txt = document.getElementById(id).textContent;
+  try {
+    await navigator.clipboard.writeText(txt);
+    toast('已复制到剪贴板');
+  } catch (_) {
+    prompt('请手动复制：', txt);
+  }
+}
+
+refreshAll();
+</script>
+</body>
+</html>

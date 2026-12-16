@@ -1,0 +1,242 @@
+name: Release & Docker Image
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label for manual build (e.g. v0.1.0-rc1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BINARY_NAME: relay-legado
+  MODULE_PATH: github.com/jackma15115/relay-legado
+
+jobs:
+  verify:
+    name: Verify Before Publish
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_tag: ${{ steps.ver.outputs.is_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ inputs.version }}" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=main-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check gofmt, vet & tests
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+
+  build-binaries:
+    name: Build ${{ matrix.os }}/${{ matrix.label }}
+    runs-on: ubuntu-latest
+    needs: verify
+    if: needs.verify.outputs.is_tag == 'true' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            goarm: ""
+            label: amd64
+            ext: ""
+            archive: tar.gz
+          - os: linux
+            arch: "386"
+            goarm: ""
+            label: "386"
+            ext: ""
+            archive: tar.gz
+          - os: linux
+            arch: arm64
+            goarm: ""
+            label: arm64
+            ext: ""
+            archive: tar.gz
+          - os: linux
+            arch: arm
+            goarm: "7"
+            label: armv7
+            ext: ""
+            archive: tar.gz
+          - os: windows
+            arch: amd64
+            goarm: ""
+            label: amd64
+            ext: ".exe"
+            archive: zip
+          - os: windows
+            arch: "386"
+            goarm: ""
+            label: "386"
+            ext: ".exe"
+            archive: zip
+          - os: windows
+            arch: arm64
+            goarm: ""
+            label: arm64
+            ext: ".exe"
+            archive: zip
+          - os: darwin
+            arch: amd64
+            goarm: ""
+            label: amd64
+            ext: ""
+            archive: tar.gz
+          - os: darwin
+            arch: arm64
+            goarm: ""
+            label: arm64
+            ext: ""
+            archive: tar.gz
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build & Package
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          GOARM: ${{ matrix.goarm }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/${BINARY_NAME}_${VERSION}_${GOOS}_${{ matrix.label }}"
+          mkdir -p "$STAGE"
+          go build -trimpath \
+            -ldflags="-s -w -X ${MODULE_PATH}/internal/api.Version=${VERSION}" \
+            -o "${STAGE}/${BINARY_NAME}${{ matrix.ext }}" \
+            ./cmd/relay
+          cp README.md .env.example "$STAGE/"
+
+          mkdir -p release-assets
+          ASSET_BASE="${BINARY_NAME}_${VERSION}_${GOOS}_${{ matrix.label }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && zip -rq "../release-assets/${ASSET_BASE}.zip" "${ASSET_BASE}")
+          else
+            tar -C dist -czf "release-assets/${ASSET_BASE}.tar.gz" "${ASSET_BASE}"
+          fi
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}-${{ matrix.label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [verify, build-binaries]
+    if: needs.verify.outputs.is_tag == 'true'
+    steps:
+      - name: Download all binary archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > checksums.txt
+          cat checksums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.verify.outputs.version, '-') }}
+
+  docker:
+    name: Build & Push Multi-Arch Docker Image (GHCR)
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) || github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-
+
+      - name: Build and push linux/amd64 & linux/arm64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ needs.verify.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
