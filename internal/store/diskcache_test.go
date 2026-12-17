@@ -64,16 +64,17 @@ func TestHybridCacheLargeItemSkipsL1AndEnforcesDiskByteBudget(t *testing.T) {
 	// L1 上限 512 KiB，L2 上限 400 KiB
 	c := NewHybridCache(dir, 512<<10, 400<<10, 100)
 
-	// 构造不可压缩随机数据 ~160 KiB（压缩后 > 128 KiB 阈值）：必须跳过 L1 只落盘 L2
+	// 构造不可压缩随机数据 ~155 KiB（base64 后再 gzip 压缩约 158~162 KiB，稳定 > 128 KiB 阈值）：
+	// 单条必须跳过 L1 只落盘 L2，且 3 条合计 ~480 KiB 必然远超 400 KiB 磁盘配额触发 LRU 淘汰
 	makeIncompressible := func(n int) string {
 		b := make([]byte, n)
 		_, _ = rand.Read(b)
 		return base64.RawStdEncoding.EncodeToString(b)
 	}
 
-	big1 := makeIncompressible(130 << 10)
-	big2 := makeIncompressible(130 << 10)
-	big3 := makeIncompressible(130 << 10)
+	big1 := makeIncompressible(155 << 10)
+	big2 := makeIncompressible(155 << 10)
+	big3 := makeIncompressible(155 << 10)
 
 	c.Set("s1:search:1", big1, 600)
 	st := c.Stats()
