@@ -970,6 +970,13 @@ function handleLoginActionResponse(res, fallbackMsg) {
   closeModal('modal-browser');
   document.getElementById('legado-webview').srcdoc = '';
   STATE.interaction = null;
+  if (res && res.state) {
+    const st = res.state;
+    document.getElementById('login-state-bar').textContent =
+      '当前状态：Cookie 域 ' + (st.cookieDomains && st.cookieDomains.length ? st.cookieDomains.join(', ') : '无') +
+      ' · KV 条目 ' + (st.kvCount || 0) + ' · LoginHeader: ' + (st.hasLoginHeader ? '已配置' : '无');
+    document.getElementById('man-var').value = st.variable || '';
+  }
   showLoginOutput(res);
   if (!res || !res.toasts || !res.toasts.length) {
     toast(fallbackMsg || '执行完成');

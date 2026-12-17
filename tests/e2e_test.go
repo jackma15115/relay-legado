@@ -1469,3 +1469,127 @@ func TestDiskCacheSurvivesRestartAndClear(t *testing.T) {
 		t.Fatalf("expected upstream re-fetch after cache clear, got contentCalls=%d", contentCalls.Load())
 	}
 }
+
+func TestSearchErrorDiagnosticsAndVolumeToc(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			switch r.URL.Query().Get("q") {
+			case "toast-empty":
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 40001, "message": "没有可用的书源（tab=download）", "items": []any{}})
+			case "http-401":
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 40102, "message": "非法请求，请先登录"})
+			case "js-boom":
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "boom": true})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "items": []any{}})
+			}
+		case "/toc":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"chapters": []map[string]any{
+					{"title": "第一卷 序幕", "url": "", "isVolume": true},
+					{"title": "第一章 开端", "url": "/ch/1", "isVolume": false},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	ts, _ := newTestRelayServer(t, t.TempDir(), 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "诊断样本源",
+		"searchUrl":      upstream.URL + "/search?q={{key}}",
+		"ruleSearch": map[string]any{
+			"bookList": `<js>
+let obj = JSON.parse(result);
+if (obj.boom) { throw new Error("mock rule boom"); }
+if (obj.code && obj.code !== 0 && obj.message) { java.toast(obj.message); }
+result = JSON.stringify(obj);
+</js>
+$.items`,
+			"name":    "$.title",
+			"bookUrl": "$.url",
+		},
+		"ruleToc": map[string]any{
+			"chapterList": "$.chapters",
+			"chapterName": "$.title",
+			"chapterUrl":  "$.url",
+			"isVolume":    "$.isVolume",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d %v", impResp.StatusCode, impBody)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 合法空结果（HTTP 200、无 toast、无 JS 错误）仍返回 HTTP 200 且不含 toasts
+	okResp, okBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=normal-empty", nil)
+	if okResp.StatusCode != http.StatusOK || len(okBody["data"].([]any)) != 0 {
+		t.Fatalf("expected 200 empty data, got %d %v", okResp.StatusCode, okBody)
+	}
+	if _, hasToasts := okBody["toasts"]; hasToasts {
+		t.Fatalf("did not expect toasts on normal empty search: %v", okBody)
+	}
+
+	// 2. HTTP 200 业务空结果带 toast：透出 toasts 并记录到管理面板事件日志
+	toastResp, toastBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=toast-empty", nil)
+	if toastResp.StatusCode != http.StatusOK || len(toastBody["data"].([]any)) != 0 {
+		t.Fatalf("expected 200 with toasts, got %d %v", toastResp.StatusCode, toastBody)
+	}
+	toasts, ok := toastBody["toasts"].([]any)
+	if !ok || len(toasts) == 0 || !strings.Contains(fmt.Sprint(toasts[0]), "tab=download") {
+		t.Fatalf("expected toast message in search response, got %v", toastBody)
+	}
+
+	// 3. 上游 HTTP 401 且解析为空：返回 502 并携带状态码与 toast 原因
+	err401Resp, err401Body := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=http-401", nil)
+	if err401Resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream 401 empty search, got %d %v", err401Resp.StatusCode, err401Body)
+	}
+	if errMsg := fmt.Sprint(err401Body["error"]); !strings.Contains(errMsg, "401") || !strings.Contains(errMsg, "请先登录") {
+		t.Fatalf("unexpected 401 error message: %q", errMsg)
+	}
+
+	// 4. 搜索规则 JS 抛错导致为空：返回 502 而非静默空数组
+	jsResp, jsBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=js-boom", nil)
+	if jsResp.StatusCode != http.StatusBadGateway || !strings.Contains(fmt.Sprint(jsBody["error"]), "mock rule boom") {
+		t.Fatalf("expected 502 on JS search error, got %d %v", jsResp.StatusCode, jsBody)
+	}
+
+	// 5. 管理面板事件日志应包含告警与错误记录
+	ovResp, ovBody := adminJSON(t, ts.URL, cookie, http.MethodGet, "/admin/api/overview", nil)
+	if ovResp.StatusCode != http.StatusOK {
+		t.Fatalf("overview failed: %d", ovResp.StatusCode)
+	}
+	evRaw, _ := json.Marshal(ovBody["events"])
+	if !strings.Contains(string(evRaw), "tab=download") || !strings.Contains(string(evRaw), "401") {
+		t.Fatalf("expected search warning and error in admin events, got %s", string(evRaw))
+	}
+
+	// 6. 目录卷标（isVolume=true 且 url 为空）不应生成无效的 /api/v1/content?...&url= 链接
+	tocResp, tocBody := getJSON(t, ts.URL+"/api/v1/toc?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/toc"), nil)
+	if tocResp.StatusCode != http.StatusOK {
+		t.Fatalf("toc failed: %d %v", tocResp.StatusCode, tocBody)
+	}
+	chs := tocBody["data"].([]any)
+	if len(chs) != 2 {
+		t.Fatalf("expected 2 toc items, got %d", len(chs))
+	}
+	vol := chs[0].(map[string]any)
+	ch1 := chs[1].(map[string]any)
+	if vol["isVolume"] != true || vol["contentApiUrl"] != "" {
+		t.Fatalf("expected volume divider to have empty contentApiUrl, got %+v", vol)
+	}
+	if !strings.Contains(fmt.Sprint(ch1["contentApiUrl"]), "/api/v1/content") {
+		t.Fatalf("expected real chapter to have contentApiUrl, got %+v", ch1)
+	}
+}

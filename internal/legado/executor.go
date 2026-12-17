@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -218,11 +219,21 @@ func ExecSearch(session *JSSession, key string, page int) (*ExecutionResult[[]Se
 		if ferr := session.LastFetchError(); ferr != nil {
 			return nil, fmt.Errorf("搜索上游请求失败: %w", ferr)
 		}
+		if session.LastJSErr != nil {
+			return nil, fmt.Errorf("搜索规则脚本执行失败: %w", session.LastJSErr)
+		}
+		if resp.Code >= 400 && resp.Code != http.StatusNotFound {
+			if len(session.Toasts) > 0 {
+				return nil, fmt.Errorf("上游返回 HTTP %d: %s", resp.Code, strings.Join(session.Toasts, "；"))
+			}
+			return nil, fmt.Errorf("上游返回 HTTP %d", resp.Code)
+		}
 	}
 	return &ExecutionResult[[]SearchBook]{
 		Data:          items,
 		Logs:          session.Logs,
 		Toasts:        session.Toasts,
+		HTTPStatus:    resp.Code,
 		HasFetchError: session.LastFetchError() != nil,
 		Mutations:     session.KV.BuildMutations(session.CookieJar),
 	}, nil
@@ -263,11 +274,21 @@ func ExecExplore(session *JSSession, exploreURL string, page int) (*ExecutionRes
 		if ferr := session.LastFetchError(); ferr != nil {
 			return nil, fmt.Errorf("发现上游请求失败: %w", ferr)
 		}
+		if session.LastJSErr != nil {
+			return nil, fmt.Errorf("发现规则脚本执行失败: %w", session.LastJSErr)
+		}
+		if resp.Code >= 400 && resp.Code != http.StatusNotFound {
+			if len(session.Toasts) > 0 {
+				return nil, fmt.Errorf("上游返回 HTTP %d: %s", resp.Code, strings.Join(session.Toasts, "；"))
+			}
+			return nil, fmt.Errorf("上游返回 HTTP %d", resp.Code)
+		}
 	}
 	return &ExecutionResult[[]SearchBook]{
 		Data:          items,
 		Logs:          session.Logs,
 		Toasts:        session.Toasts,
+		HTTPStatus:    resp.Code,
 		HasFetchError: session.LastFetchError() != nil,
 		Mutations:     session.KV.BuildMutations(session.CookieJar),
 	}, nil

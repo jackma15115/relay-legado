@@ -632,7 +632,7 @@ func rankAndLimitBookItems(items []BookItem, q string, limit int) []BookItem {
 	return out
 }
 
-func (s *Server) searchOne(ctx context.Context, base string, managed store.ManagedSource, q string, page, limit int) ([]BookItem, int, error) {
+func (s *Server) searchOne(ctx context.Context, base string, managed store.ManagedSource, q string, page, limit int) ([]BookItem, int, []string, error) {
 	cacheCap := s.Cfg.MaxSearchResults
 	if limit > 0 && cacheCap > 0 && limit > cacheCap {
 		cacheCap = limit
@@ -645,11 +645,12 @@ func (s *Server) searchOne(ctx context.Context, base string, managed store.Manag
 	if s.Store.ResponseCache.GetInto(cacheKey, &cached) {
 		s.Stats.RecordHit()
 		trimmed, total := rankAndLimitSearchBooks(cached, q, limit)
-		return s.mapBookItems(base, managed, trimmed), total, nil
+		return s.mapBookItems(base, managed, trimmed), total, nil, nil
 	}
 	type searchRawResult struct {
-		books []legado.SearchBook
-		total int
+		books  []legado.SearchBook
+		total  int
+		toasts []string
 	}
 	val, err := s.flights.Do(ctx, cacheKey, func(fctx context.Context) (any, error) {
 		var hit []legado.SearchBook
@@ -669,14 +670,17 @@ func (s *Server) searchOne(ctx context.Context, base string, managed store.Manag
 		if fctx.Err() == nil && len(ranked) > 0 && !res.HasFetchError {
 			s.Store.ResponseCache.Set(cacheKey, ranked, ttl)
 		}
-		return searchRawResult{books: ranked, total: total}, nil
+		if len(ranked) == 0 && len(res.Toasts) > 0 {
+			s.Stats.Log("warn", fmt.Sprintf("搜索无结果 (%s, q=%s): %s", managed.PublicName(), q, strings.Join(res.Toasts, " | ")))
+		}
+		return searchRawResult{books: ranked, total: total, toasts: res.Toasts}, nil
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	got := val.(searchRawResult)
 	trimmed, _ := rankAndLimitSearchBooks(got.books, q, limit)
-	return s.mapBookItems(base, managed, trimmed), got.total, nil
+	return s.mapBookItems(base, managed, trimmed), got.total, got.toasts, nil
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -707,6 +711,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 		results := make([][]BookItem, len(targets))
 		totals := make([]int, len(targets))
+		toastLists := make([][]string, len(targets))
 		sem := make(chan struct{}, 4)
 		var wg sync.WaitGroup
 		for i, m := range targets {
@@ -715,21 +720,33 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				if items, total, err := s.searchOne(r.Context(), base, ms, q, page, limit); err == nil {
-					results[idx] = items
-					totals[idx] = total
+				items, total, toasts, err := s.searchOne(r.Context(), base, ms, q, page, limit)
+				if err != nil {
+					s.Stats.Log("error", fmt.Sprintf("聚合搜索失败 (%s, q=%s): %v", ms.PublicName(), q, err))
+					return
 				}
+				results[idx] = items
+				totals[idx] = total
+				toastLists[idx] = toasts
 			}(i, m)
 		}
 		wg.Wait()
 		merged := make([]BookItem, 0)
 		totalFound := 0
+		var allToasts []string
+		seenToast := make(map[string]struct{})
 		for i, chunk := range results {
 			merged = append(merged, chunk...)
 			totalFound += totals[i]
+			for _, t := range toastLists[i] {
+				if _, dup := seenToast[t]; !dup {
+					seenToast[t] = struct{}{}
+					allToasts = append(allToasts, t)
+				}
+			}
 		}
 		merged = rankAndLimitBookItems(merged, q, limit)
-		writeAPIJSON(w, http.StatusOK, map[string]any{
+		payload := map[string]any{
 			"ok":        true,
 			"source":    "all",
 			"q":         q,
@@ -737,7 +754,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			"total":     totalFound,
 			"truncated": totalFound > len(merged),
 			"data":      merged,
-		})
+		}
+		if len(allToasts) > 0 {
+			payload["toasts"] = allToasts
+		}
+		writeAPIJSON(w, http.StatusOK, payload)
 		return
 	}
 
@@ -746,12 +767,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
 		return
 	}
-	items, totalFound, err := s.searchOne(r.Context(), base, managed, q, page, limit)
+	items, totalFound, toasts, err := s.searchOne(r.Context(), base, managed, q, page, limit)
 	if err != nil {
+		s.Stats.Log("error", fmt.Sprintf("搜索失败 (%s, q=%s): %v", managed.PublicName(), q, err))
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeAPIJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"ok":        true,
 		"source":    managed.ID,
 		"q":         q,
@@ -759,7 +781,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"total":     totalFound,
 		"truncated": totalFound > len(items),
 		"data":      items,
-	})
+	}
+	if len(toasts) > 0 {
+		payload["toasts"] = toasts
+	}
+	writeAPIJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
@@ -785,11 +811,15 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	type exploreRawResult struct {
+		books  []legado.SearchBook
+		toasts []string
+	}
 	val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
 		var hit []legado.SearchBook
 		if s.Store.ResponseCache.GetInto(cacheKey, &hit) {
 			s.Stats.RecordHit()
-			return hit, nil
+			return exploreRawResult{books: hit}, nil
 		}
 		s.Stats.RecordMiss()
 		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
@@ -801,14 +831,23 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 		if fctx.Err() == nil && len(res.Data) > 0 && !res.HasFetchError {
 			s.Store.ResponseCache.Set(cacheKey, res.Data, s.Cfg.Snapshot().CacheTTL.Explore)
 		}
-		return res.Data, nil
+		if len(res.Data) == 0 && len(res.Toasts) > 0 {
+			s.Stats.Log("warn", fmt.Sprintf("发现无结果 (%s): %s", managed.PublicName(), strings.Join(res.Toasts, " | ")))
+		}
+		return exploreRawResult{books: res.Data, toasts: res.Toasts}, nil
 	})
 	if err != nil {
+		s.Stats.Log("error", fmt.Sprintf("发现失败 (%s): %v", managed.PublicName(), err))
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	items := s.mapBookItems(base, managed, val.([]legado.SearchBook))
-	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items})
+	got := val.(exploreRawResult)
+	items := s.mapBookItems(base, managed, got.books)
+	payload := map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items}
+	if len(got.toasts) > 0 {
+		payload["toasts"] = got.toasts
+	}
+	writeAPIJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
@@ -971,12 +1010,16 @@ func (s *Server) handleToc(w http.ResponseWriter, r *http.Request) {
 	out := make([]ChapterItem, 0, len(chapters))
 	for _, ch := range chapters {
 		chRef := s.Store.Contexts.PutChapter(managed.ID, ch, ref)
+		contentAPIURL := ""
+		if !ch.IsVolume || strings.TrimSpace(ch.URL) != "" {
+			contentAPIURL = s.buildContentAPIURL(base, managed.ID, chRef, ref, ch.URL)
+		}
 		out = append(out, ChapterItem{
 			Index:         ch.Index,
 			Ref:           chRef,
 			Title:         ch.Title,
 			URL:           ch.URL,
-			ContentAPIURL: s.buildContentAPIURL(base, managed.ID, chRef, ref, ch.URL),
+			ContentAPIURL: contentAPIURL,
 			IsVolume:      ch.IsVolume,
 			IsVip:         ch.IsVip,
 		})
