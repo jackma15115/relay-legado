@@ -36,7 +36,7 @@
 +--------------------------+        +--------------------------------------------+        +---------------------+
 |  客户端 / 调用方          |        |             relay-legado (Go)              |        |  任意上游书源站点    |
 |  - Legado 客户端          |  JSON  |  /api/v1/*  (CORS + Client API Key + LRU)  |  HTTP  |  - HTML (UTF-8/GBK) |
-|  - 第三方阅读器 / App     +------->+  runner     (每源串行锁 + 限流 + 超时中断)  +------->+  - 加密 JSON API    |
+|  - 第三方阅读器 / App     +------->+  runner     (有界并发 + 限流 + 超时中断)    +------->+  - 加密 JSON API    |
 |  - 自定义 HTTP 客户端     |        |  legado     (Goja JS 沙箱 + 规则引擎)      |  SSRF  |  - 登录态 Cookie 站 |
 |                          |        |  store      (JSON 持久化 + 上下文补水表)    |  Guard |  - 纯 JS mainJs 源  |
 +--------------------------+        +--------------------------------------------+        +---------------------+
@@ -74,9 +74,9 @@ relay-legado/
 │   ├── netx/                    # 出站 HTTP 客户端（SSRF 拦截、DNS 绑定、重定向复检、gzip/deflate）(+ 单测)
 │   ├── legado/                  # Legado 规则/URL/加密/Goja 沙箱/执行器/零 JS 薄书源生成器
 │   ├── store/                   # 书源与每源状态原子落盘、LRU 缓存、上下文补水表、统计事件
-│   ├── runner/                  # 单源串行调度、每源限流、超时控制与状态增量回写
+│   ├── runner/                  # 每源有界并发调度、平滑限流、超时控制与状态增量回写
 │   ├── admin/                   # /admin/* 与 /admin/api/* 路由、HMAC 会话、交互式子菜单桥接与 embed 页面
-│   └── api/                     # /healthz 与 /api/v1/* 公开中继路由、CORS 与 Client API Key 鉴权
+│   └── api/                     # /healthz 与 /api/v1/* 公开中继路由、singleflight 去重、gzip 压缩、CORS 与鉴权
 ├── tests/
 │   └── e2e_test.go              # 全链路黑盒集成与安全测试套件
 ├── deploy/
@@ -224,7 +224,7 @@ make build
 | `RELAY_CLIENT_API_KEY` | `""` | 下游客户端访问口令 |
 | `RELAY_CORS_ORIGINS` | `""` | 允许跨站访问 `/api/v1/*` 的前端源，支持 `*`、精确域名、通配符 `https://*.example.com`、RE2 正则 `/pattern/` 或 `re:pattern` |
 | `RELAY_DEVICE_ID` | `""` | 默认 `java.deviceID()`；留空时首次启动自动生成 16 位十六进制 Android ID 并持久化 |
-| `RELAY_DEFAULT_INTERVAL_MS` | `500` | 默认单书源请求最小间隔（ms） |
+| `RELAY_DEFAULT_INTERVAL_MS` | `100` | 默认单书源请求最小间隔（ms） |
 | `RELAY_CACHE_TTL_EXPLORE_KINDS` | `3600` | 发现分类缓存时长（秒，0 为关闭） |
 | `RELAY_CACHE_TTL_SEARCH` | `600` | 搜索结果缓存时长（秒） |
 | `RELAY_CACHE_TTL_EXPLORE` | `600` | 发现列表缓存时长（秒） |
@@ -275,7 +275,7 @@ relay-data/
 
 - **管理面与数据面隔离**：`/admin/*` 永不输出跨站 CORS 响应头，依赖 `HttpOnly + SameSite=Lax` HMAC Cookie，所有写操作强制同源 `Origin/Referer` 校验；交互式子菜单运行在无 `allow-same-origin` 的隔离沙箱 `<iframe>` 中。
 - **SSRF 防护**：默认拦截所有私网、回环、链路本地、保留段 IP（含 IPv4-mapped IPv6），解析后通过 `DialContext` 绑定目标 IP 防 DNS Rebinding，重定向逐跳复检并剥离跨源敏感头。
-- **JS 沙箱隔离**：每次执行运行在全新 Goja Runtime 中，不暴露宿主机文件系统/OS 接口，超时由独立 watchdog 触发 `vm.Interrupt` 强杀。
+- **JS 沙箱隔离**：每个请求会话运行在独立的 Goja Runtime 池中（无跨请求/跨书源状态污染），不暴露宿主机文件系统/OS 接口，超时由独立 watchdog 触发 `vm.Interrupt` 强杀。
 
 ---
 

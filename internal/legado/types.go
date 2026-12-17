@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -348,6 +349,7 @@ func ParseLoginUI(raw string) []RowUI {
 /* ----------------------------- 内存 CookieJar ----------------------------- */
 
 type MemoryCookieJar struct {
+	mu           sync.RWMutex
 	store        map[string]string
 	dirtySet     map[string]string
 	dirtyDeleted map[string]bool
@@ -423,6 +425,8 @@ func (j *MemoryCookieJar) GetCookie(rawURL string) string {
 	if host == "" {
 		return ""
 	}
+	j.mu.RLock()
+	defer j.mu.RUnlock()
 	merged := make(map[string]string)
 	parts := strings.Split(host, ".")
 	for i := len(parts) - 2; i >= 0; i-- {
@@ -445,14 +449,16 @@ func (j *MemoryCookieJar) GetKey(rawURL, key string) string {
 	return parseCookieMap(j.GetCookie(rawURL))[key]
 }
 
-func (j *MemoryCookieJar) SetCookie(rawURL, cookie string) {
-	dom := CookieDomainKey(rawURL)
+func (j *MemoryCookieJar) setCookieLocked(dom, cookie string) {
 	if dom == "" {
 		return
 	}
 	cookie = strings.TrimSpace(cookie)
 	if cookie == "" {
-		j.RemoveCookie(rawURL)
+		j.removeCookieLocked(dom)
+		return
+	}
+	if cur, ok := j.store[dom]; ok && cur == cookie && !j.dirtyDeleted[dom] {
 		return
 	}
 	j.store[dom] = cookie
@@ -460,14 +466,33 @@ func (j *MemoryCookieJar) SetCookie(rawURL, cookie string) {
 	delete(j.dirtyDeleted, dom)
 }
 
-func (j *MemoryCookieJar) RemoveCookie(rawURL string) {
-	dom := CookieDomainKey(rawURL)
+func (j *MemoryCookieJar) removeCookieLocked(dom string) {
 	if dom == "" {
 		return
 	}
 	delete(j.store, dom)
 	delete(j.dirtySet, dom)
 	j.dirtyDeleted[dom] = true
+}
+
+func (j *MemoryCookieJar) SetCookie(rawURL, cookie string) {
+	dom := CookieDomainKey(rawURL)
+	if dom == "" {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.setCookieLocked(dom, cookie)
+}
+
+func (j *MemoryCookieJar) RemoveCookie(rawURL string) {
+	dom := CookieDomainKey(rawURL)
+	if dom == "" {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.removeCookieLocked(dom)
 }
 
 func (j *MemoryCookieJar) MergeSetCookies(rawURL string, setCookies []string) {
@@ -478,6 +503,8 @@ func (j *MemoryCookieJar) MergeSetCookies(rawURL string, setCookies []string) {
 	if baseDom == "" {
 		return
 	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	byDom := make(map[string]map[string]string)
 	for _, sc := range setCookies {
 		segs := strings.Split(sc, ";")
@@ -519,9 +546,9 @@ func (j *MemoryCookieJar) MergeSetCookies(rawURL string, setCookies []string) {
 	for dom, cmap := range byDom {
 		formatted := formatCookieMap(cmap)
 		if formatted == "" {
-			j.RemoveCookie(dom)
+			j.removeCookieLocked(dom)
 		} else {
-			j.SetCookie(dom, formatted)
+			j.setCookieLocked(dom, formatted)
 		}
 	}
 }
@@ -529,6 +556,7 @@ func (j *MemoryCookieJar) MergeSetCookies(rawURL string, setCookies []string) {
 /* ------------------------------ 内存 KV ------------------------------ */
 
 type MemoryKVStore struct {
+	mu           sync.RWMutex
 	store        map[string]KVEntry
 	memStore     map[string]any
 	dirtySet     map[string]KVEntry
@@ -552,12 +580,18 @@ func NewMemoryKVStore(initial map[string]KVEntry) *MemoryKVStore {
 }
 
 func (k *MemoryKVStore) Get(key string) (string, bool) {
+	k.mu.RLock()
 	rec, ok := k.store[key]
+	k.mu.RUnlock()
 	if !ok {
 		return "", false
 	}
 	if rec.ExpiresAt > 0 && rec.ExpiresAt <= time.Now().UnixMilli() {
-		delete(k.store, key)
+		k.mu.Lock()
+		if cur, exists := k.store[key]; exists && cur.ExpiresAt > 0 && cur.ExpiresAt <= time.Now().UnixMilli() {
+			delete(k.store, key)
+		}
+		k.mu.Unlock()
 		return "", false
 	}
 	return rec.Value, true
@@ -569,22 +603,48 @@ func (k *MemoryKVStore) Put(key, value string, saveTimeSec int64) {
 		exp = time.Now().UnixMilli() + saveTimeSec*1000
 	}
 	entry := KVEntry{Value: value, ExpiresAt: exp}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if cur, ok := k.store[key]; ok && cur == entry && !k.dirtyDeleted[key] {
+		return
+	}
 	k.store[key] = entry
 	k.dirtySet[key] = entry
 	delete(k.dirtyDeleted, key)
 }
 
 func (k *MemoryKVStore) Delete(key string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	delete(k.store, key)
 	delete(k.dirtySet, key)
 	k.dirtyDeleted[key] = true
 }
 
-func (k *MemoryKVStore) PutMemory(key string, val any) { k.memStore[key] = val }
-func (k *MemoryKVStore) GetMemory(key string) any      { return k.memStore[key] }
-func (k *MemoryKVStore) DeleteMemory(key string)       { delete(k.memStore, key) }
+func (k *MemoryKVStore) PutMemory(key string, val any) {
+	k.mu.Lock()
+	k.memStore[key] = val
+	k.mu.Unlock()
+}
+
+func (k *MemoryKVStore) GetMemory(key string) any {
+	k.mu.RLock()
+	v := k.memStore[key]
+	k.mu.RUnlock()
+	return v
+}
+
+func (k *MemoryKVStore) DeleteMemory(key string) {
+	k.mu.Lock()
+	delete(k.memStore, key)
+	k.mu.Unlock()
+}
 
 func (k *MemoryKVStore) BuildMutations(jar *MemoryCookieJar) StateMutations {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	jar.mu.RLock()
+	defer jar.mu.RUnlock()
 	m := StateMutations{
 		CookiesSet: CloneStringMap(jar.dirtySet),
 		KVSet:      make(map[string]KVEntry, len(k.dirtySet)),

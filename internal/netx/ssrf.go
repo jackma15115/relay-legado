@@ -12,11 +12,19 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
-const maxRedirects = 5
+const (
+	maxRedirects       = 5
+	dnsCacheTTL        = 60 * time.Second
+	maxDNSCacheEntries = 512
+	maxPooledClients   = 32
+	perIPDialTimeout   = 6 * time.Second
+)
 
 type SSRFPolicy struct {
 	AllowPrivateNets    bool
@@ -76,6 +84,16 @@ var reservedPrefixes = func() []netip.Prefix {
 	return out
 }()
 
+func isPrivateOrReservedAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range reservedPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func IsPrivateOrReservedIP(raw string) bool {
 	s := strings.TrimSpace(strings.Trim(raw, "[]"))
 	if i := strings.IndexByte(s, '%'); i >= 0 {
@@ -85,13 +103,7 @@ func IsPrivateOrReservedIP(raw string) bool {
 	if err != nil {
 		return true
 	}
-	addr = addr.Unmap()
-	for _, p := range reservedPrefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return isPrivateOrReservedAddr(addr)
 }
 
 func isHostAllowlisted(host string, list []string) bool {
@@ -104,49 +116,272 @@ func isHostAllowlisted(host string, list []string) bool {
 	return false
 }
 
-func validateAndResolveHost(ctx context.Context, rawURL string, policy SSRFPolicy) (*url.URL, string, error) {
+type dnsCacheEntry struct {
+	ips       []netip.Addr
+	expiresAt time.Time
+}
+
+var (
+	dnsCacheMu sync.RWMutex
+	dnsCache   = make(map[string]dnsCacheEntry)
+
+	clientPoolMu sync.RWMutex
+	clientPool   = make(map[string]*http.Client)
+)
+
+func evictDNSCache(host string) {
+	low := strings.ToLower(strings.TrimSpace(host))
+	if low == "" {
+		return
+	}
+	dnsCacheMu.Lock()
+	delete(dnsCache, low)
+	dnsCacheMu.Unlock()
+}
+
+func lookupHostIPs(ctx context.Context, host string, skipCache bool) ([]netip.Addr, bool, error) {
+	low := strings.ToLower(strings.TrimSpace(host))
+	if !skipCache {
+		dnsCacheMu.RLock()
+		if ent, ok := dnsCache[low]; ok && time.Now().Before(ent.expiresAt) && len(ent.ips) > 0 {
+			ips := ent.ips
+			dnsCacheMu.RUnlock()
+			return ips, true, nil
+		}
+		dnsCacheMu.RUnlock()
+	}
+
+	raw, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, false, fmt.Errorf("DNS 解析失败 (%s): %w", host, err)
+	}
+	if len(raw) == 0 {
+		return nil, false, fmt.Errorf("DNS 解析无记录: %s", host)
+	}
+
+	seen := make(map[netip.Addr]struct{}, len(raw))
+	v4 := make([]netip.Addr, 0, len(raw))
+	v6 := make([]netip.Addr, 0, len(raw))
+	for _, ipAddr := range raw {
+		addr, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		if addr.Is4() {
+			v4 = append(v4, addr)
+		} else {
+			v6 = append(v6, addr)
+		}
+	}
+	ordered := append(v4, v6...)
+	if len(ordered) == 0 {
+		return nil, false, fmt.Errorf("DNS 解析无有效 IP: %s", host)
+	}
+
+	dnsCacheMu.Lock()
+	if len(dnsCache) >= maxDNSCacheEntries {
+		now := time.Now()
+		for k, ent := range dnsCache {
+			if !now.Before(ent.expiresAt) {
+				delete(dnsCache, k)
+			}
+		}
+		if len(dnsCache) >= maxDNSCacheEntries {
+			dnsCache = make(map[string]dnsCacheEntry, maxDNSCacheEntries/2)
+		}
+	}
+	dnsCache[low] = dnsCacheEntry{
+		ips:       ordered,
+		expiresAt: time.Now().Add(dnsCacheTTL),
+	}
+	dnsCacheMu.Unlock()
+	return ordered, false, nil
+}
+
+func validateIPsAgainstPolicy(host string, ips []netip.Addr, policy SSRFPolicy) error {
+	if policy.AllowPrivateNets || isHostAllowlisted(host, policy.AllowedPrivateHosts) {
+		return nil
+	}
+	for _, addr := range ips {
+		if isPrivateOrReservedAddr(addr) {
+			return fmt.Errorf("已拦截解析到私网/回环 IP 的目标: %s (%s)", host, addr.String())
+		}
+	}
+	return nil
+}
+
+func validateURLHost(ctx context.Context, rawURL string, policy SSRFPolicy) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, "", fmt.Errorf("非法目标 URL: %s", rawURL)
+		return nil, fmt.Errorf("非法目标 URL: %s", rawURL)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return nil, "", fmt.Errorf("不允许的协议 %s（仅允许 http / https）", u.Scheme)
+		return nil, fmt.Errorf("不允许的协议 %s（仅允许 http / https）", u.Scheme)
 	}
 	host := u.Hostname()
 	if host == "" {
-		return nil, "", errors.New("目标 URL 缺少主机名")
+		return nil, errors.New("目标 URL 缺少主机名")
 	}
 
 	bypass := policy.AllowPrivateNets || isHostAllowlisted(host, policy.AllowedPrivateHosts)
 
 	if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-		if !bypass && IsPrivateOrReservedIP(addr.String()) {
-			return nil, "", fmt.Errorf("已拦截私网/回环地址请求: %s", host)
+		if !bypass && isPrivateOrReservedAddr(addr) {
+			return nil, fmt.Errorf("已拦截私网/回环地址请求: %s", host)
 		}
-		return u, addr.String(), nil
+		return u, nil
 	}
 
 	lowHost := strings.ToLower(host)
 	if !bypass && (lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost")) {
-		return nil, "", fmt.Errorf("已拦截本机域名请求: %s", host)
+		return nil, fmt.Errorf("已拦截本机域名请求: %s", host)
 	}
 
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, _, err := lookupHostIPs(ctx, host, false)
 	if err != nil {
-		return nil, "", fmt.Errorf("DNS 解析失败 (%s): %w", host, err)
+		return nil, err
 	}
-	if len(ips) == 0 {
-		return nil, "", fmt.Errorf("DNS 解析无记录: %s", host)
+	if err := validateIPsAgainstPolicy(host, ips, policy); err != nil {
+		return nil, err
 	}
-	if !bypass {
-		for _, ip := range ips {
-			if IsPrivateOrReservedIP(ip.IP.String()) {
-				return nil, "", fmt.Errorf("已拦截解析到私网/回环 IP 的目标: %s (%s)", host, ip.IP.String())
+	return u, nil
+}
+
+func dialValidatedIPs(ctx context.Context, network, port string, ips []netip.Addr) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for i, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if len(ips) > 1 && i < len(ips)-1 {
+			attemptCtx, cancel = context.WithTimeout(ctx, perIPDialTimeout)
+		}
+		conn, err := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func dialWithPolicy(ctx context.Context, network, addr string, policy SSRFPolicy) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	bypass := policy.AllowPrivateNets || isHostAllowlisted(host, policy.AllowedPrivateHosts)
+
+	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		if !bypass && isPrivateOrReservedAddr(ip) {
+			return nil, fmt.Errorf("已拦截私网/回环地址请求: %s", host)
+		}
+		return dialValidatedIPs(ctx, network, port, []netip.Addr{ip.Unmap()})
+	}
+
+	lowHost := strings.ToLower(host)
+	if !bypass && (lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost")) {
+		return nil, fmt.Errorf("已拦截本机域名请求: %s", host)
+	}
+
+	ips, fromCache, err := lookupHostIPs(ctx, host, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateIPsAgainstPolicy(host, ips, policy); err != nil {
+		return nil, err
+	}
+	conn, err := dialValidatedIPs(ctx, network, port, ips)
+	if err == nil {
+		return conn, nil
+	}
+	if fromCache && ctx.Err() == nil {
+		evictDNSCache(host)
+		freshIPs, _, rerr := lookupHostIPs(ctx, host, true)
+		if rerr == nil {
+			if verr := validateIPsAgainstPolicy(host, freshIPs, policy); verr != nil {
+				return nil, verr
+			}
+			if conn2, err2 := dialValidatedIPs(ctx, network, port, freshIPs); err2 == nil {
+				return conn2, nil
 			}
 		}
 	}
-	return u, ips[0].IP.String(), nil
+	return nil, err
+}
+
+func policyPoolKey(policy SSRFPolicy) (string, SSRFPolicy) {
+	hosts := make([]string, 0, len(policy.AllowedPrivateHosts))
+	for _, h := range policy.AllowedPrivateHosts {
+		if t := strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]")); t != "" {
+			hosts = append(hosts, t)
+		}
+	}
+	sort.Strings(hosts)
+	cp := SSRFPolicy{
+		AllowPrivateNets:    policy.AllowPrivateNets,
+		AllowedPrivateHosts: hosts,
+	}
+	return fmt.Sprintf("%v|%s", cp.AllowPrivateNets, strings.Join(hosts, ",")), cp
+}
+
+func getPooledClient(policy SSRFPolicy) *http.Client {
+	key, policyCopy := policyPoolKey(policy)
+	clientPoolMu.RLock()
+	if c, ok := clientPool[key]; ok {
+		clientPoolMu.RUnlock()
+		return c
+	}
+	clientPoolMu.RUnlock()
+
+	tr := &http.Transport{
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return dialWithPolicy(dctx, network, addr, policyCopy)
+		},
+	}
+	client := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	clientPoolMu.Lock()
+	if existing, ok := clientPool[key]; ok {
+		clientPoolMu.Unlock()
+		return existing
+	}
+	if len(clientPool) >= maxPooledClients {
+		for k, old := range clientPool {
+			if oldTr, ok := old.Transport.(*http.Transport); ok {
+				oldTr.CloseIdleConnections()
+			}
+			delete(clientPool, k)
+		}
+	}
+	clientPool[key] = client
+	clientPoolMu.Unlock()
+	return client
 }
 
 func readLimitedBytes(r io.Reader, limit int64) ([]byte, error) {
@@ -216,35 +451,12 @@ func Fetch(ctx context.Context, spec Request, policy SSRFPolicy) (*Response, err
 	var allSetCookies []string
 	redirected := false
 
+	client := getPooledClient(policy)
+
 	for hop := 0; hop <= maxRedirects; hop++ {
-		parsedURL, pinnedIP, err := validateAndResolveHost(reqCtx, curURL, policy)
+		parsedURL, err := validateURLHost(reqCtx, curURL, policy)
 		if err != nil {
 			return nil, err
-		}
-
-		port := parsedURL.Port()
-		if port == "" {
-			if strings.EqualFold(parsedURL.Scheme, "https") {
-				port = "443"
-			} else {
-				port = "80"
-			}
-		}
-		pinnedAddr := net.JoinHostPort(pinnedIP, port)
-
-		dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
-		transport := &http.Transport{
-			DisableCompression: true,
-			ForceAttemptHTTP2:  true,
-			DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
-				return dialer.DialContext(dctx, network, pinnedAddr)
-			},
-		}
-		client := &http.Client{
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
 		}
 
 		var bodyReader io.Reader
@@ -253,7 +465,6 @@ func Fetch(ctx context.Context, spec Request, policy SSRFPolicy) (*Response, err
 		}
 		req, err := http.NewRequestWithContext(reqCtx, curMethod, sanitizeRequestURL(parsedURL), bodyReader)
 		if err != nil {
-			transport.CloseIdleConnections()
 			return nil, err
 		}
 		hasAcceptEnc := false
@@ -272,7 +483,6 @@ func Fetch(ctx context.Context, spec Request, policy SSRFPolicy) (*Response, err
 
 		resp, err := client.Do(req)
 		if err != nil {
-			transport.CloseIdleConnections()
 			return nil, err
 		}
 
@@ -286,7 +496,6 @@ func Fetch(ctx context.Context, spec Request, policy SSRFPolicy) (*Response, err
 			(resp.StatusCode == 301 || resp.StatusCode == 302 || resp.StatusCode == 303 || resp.StatusCode == 307 || resp.StatusCode == 308) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			transport.CloseIdleConnections()
 
 			if hop == maxRedirects {
 				return nil, fmt.Errorf("重定向次数超过上限 (%d)", maxRedirects)
@@ -333,9 +542,11 @@ func Fetch(ctx context.Context, spec Request, policy SSRFPolicy) (*Response, err
 		raw, readErr := readLimitedBytes(reader, maxBytes)
 		if closeExtra != nil {
 			_ = closeExtra.Close()
+			if readErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			}
 		}
 		_ = resp.Body.Close()
-		transport.CloseIdleConnections()
 		if readErr != nil {
 			return nil, readErr
 		}

@@ -413,7 +413,7 @@ func Load(opts *Options) *Config {
 		allowedHosts = opts.AllowedPrivateHosts
 	}
 
-	defaultInterval := maxInt64(0, envInt("RELAY_DEFAULT_INTERVAL_MS", 500))
+	defaultInterval := maxInt64(0, envInt("RELAY_DEFAULT_INTERVAL_MS", 100))
 	if opts != nil && opts.DefaultIntervalMS != nil {
 		defaultInterval = maxInt64(0, *opts.DefaultIntervalMS)
 	}

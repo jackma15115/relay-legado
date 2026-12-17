@@ -8,6 +8,8 @@
 # Runtime state & secrets
 /relay-data/
 /data/
+/real_test_env/
+real_test_env/
 .env
 .env.*
 !.env.example

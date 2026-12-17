@@ -24,7 +24,79 @@ import (
 	"github.com/jackma15115/relay-legado/internal/netx"
 )
 
-var ErrScriptTimeout = errors.New("书源脚本执行超时（已强制中断）")
+var (
+	ErrScriptTimeout = errors.New("书源脚本执行超时（已强制中断）")
+
+	progCacheMu  sync.RWMutex
+	progCache    = make(map[[32]byte]*goja.Program)
+	maxProgCache = 512
+)
+
+func compileCachedProgram(mode, name, code string) (*goja.Program, error) {
+	key := sha256.Sum256([]byte(mode + "\x00" + code))
+	progCacheMu.RLock()
+	if p, ok := progCache[key]; ok {
+		progCacheMu.RUnlock()
+		return p, nil
+	}
+	progCacheMu.RUnlock()
+
+	p, err := goja.Compile(name, code, false)
+	if err != nil {
+		return nil, err
+	}
+	progCacheMu.Lock()
+	if len(progCache) >= maxProgCache {
+		progCache = make(map[[32]byte]*goja.Program, maxProgCache/2)
+	}
+	progCache[key] = p
+	progCacheMu.Unlock()
+	return p, nil
+}
+
+func compileJSLibProgram(src string) (*goja.Program, error) {
+	return compileCachedProgram("lib", "jsLib.js", src)
+}
+
+func compileSnippetProgram(src string) (*goja.Program, error) {
+	key := sha256.Sum256([]byte("snip\x00" + src))
+	progCacheMu.RLock()
+	if p, ok := progCache[key]; ok {
+		progCacheMu.RUnlock()
+		return p, nil
+	}
+	progCacheMu.RUnlock()
+
+	p, err := goja.Compile("snippet.js", "{\n"+src+"\n}", false)
+	if err != nil {
+		if isReturnSyntaxErr(err) {
+			p, err = goja.Compile("snippet.js", "(function(){\n"+src+"\n}).call(this)", false)
+		} else {
+			if rawP, rawErr := goja.Compile("snippet.js", src, false); rawErr == nil {
+				p, err = rawP, nil
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	progCacheMu.Lock()
+	if len(progCache) >= maxProgCache {
+		progCache = make(map[[32]byte]*goja.Program, maxProgCache/2)
+	}
+	progCache[key] = p
+	progCacheMu.Unlock()
+	return p, nil
+}
+
+type pooledVM struct {
+	vm              *goja.Runtime
+	hasJSLib        bool
+	rc              *RuleContext
+	currentContent  any
+	inHeaderEval    bool
+	lastBindingKeys []string
+}
 
 type HTTPFetcher func(ctx context.Context, req netx.Request) (*netx.Response, error)
 type BrowserPromptFunc func(ctx context.Context, req BrowserRequest) (*StrResponse, error)
@@ -47,11 +119,15 @@ type JSSession struct {
 	LastJSErr      error
 	vars           map[string]string
 	tickCounters   map[string]int
-	inHeaderEval   bool
 	mu             sync.Mutex
+	vmMu           sync.Mutex
+	idleVMs        []*pooledVM
 	timerMu        sync.Mutex
-	activeVM       *goja.Runtime
-	activeTimer    *time.Timer
+	activeVMs      map[*goja.Runtime]struct{}
+	deadlineTimer  *time.Timer
+	timedOut       bool
+	ctxWatchOnce   sync.Once
+	stopCtxWatch   func() bool
 }
 
 func NewJSSession(ctx context.Context, timeout time.Duration, src BookSource, jar *MemoryCookieJar, kv *MemoryKVStore, deviceID string, fetcher HTTPFetcher) *JSSession {
@@ -73,10 +149,96 @@ func NewJSSession(ctx context.Context, timeout time.Duration, src BookSource, ja
 	}
 }
 
+// Close 释放会话关联的上下文监听、超时定时器与缓存的 Goja VM。
+func (s *JSSession) Close() {
+	s.timerMu.Lock()
+	if s.deadlineTimer != nil {
+		s.deadlineTimer.Stop()
+		s.deadlineTimer = nil
+	}
+	stopWatch := s.stopCtxWatch
+	s.stopCtxWatch = nil
+	s.timerMu.Unlock()
+	if stopWatch != nil {
+		stopWatch()
+	}
+	s.vmMu.Lock()
+	s.idleVMs = nil
+	s.vmMu.Unlock()
+}
+
+func (s *JSSession) ensureCtxWatch() {
+	s.ctxWatchOnce.Do(func() {
+		if s.Ctx != nil && s.Ctx.Done() != nil {
+			stop := context.AfterFunc(s.Ctx, func() {
+				s.interruptAllActive(s.Ctx.Err())
+			})
+			s.timerMu.Lock()
+			s.stopCtxWatch = stop
+			s.timerMu.Unlock()
+		}
+	})
+}
+
+func (s *JSSession) interruptAllActive(reason any) {
+	s.timerMu.Lock()
+	if reason == ErrScriptTimeout {
+		s.timedOut = true
+	}
+	vms := make([]*goja.Runtime, 0, len(s.activeVMs))
+	for vm := range s.activeVMs {
+		vms = append(vms, vm)
+	}
+	s.timerMu.Unlock()
+	for _, vm := range vms {
+		vm.Interrupt(reason)
+	}
+}
+
+func (s *JSSession) registerActiveVM(vm *goja.Runtime) error {
+	s.ensureCtxWatch()
+	s.timerMu.Lock()
+	defer s.timerMu.Unlock()
+	if s.Ctx != nil {
+		if err := s.Ctx.Err(); err != nil {
+			return err
+		}
+	}
+	remaining := time.Until(s.Deadline)
+	if s.timedOut || remaining <= 0 {
+		s.timedOut = true
+		return ErrScriptTimeout
+	}
+	vm.ClearInterrupt()
+	if s.activeVMs == nil {
+		s.activeVMs = make(map[*goja.Runtime]struct{}, 2)
+	}
+	s.activeVMs[vm] = struct{}{}
+	if len(s.activeVMs) == 1 {
+		if s.deadlineTimer == nil {
+			s.deadlineTimer = time.AfterFunc(remaining, func() {
+				s.interruptAllActive(ErrScriptTimeout)
+			})
+		} else {
+			s.deadlineTimer.Reset(remaining)
+		}
+	}
+	return nil
+}
+
+func (s *JSSession) unregisterActiveVM(vm *goja.Runtime) {
+	s.timerMu.Lock()
+	delete(s.activeVMs, vm)
+	if len(s.activeVMs) == 0 && s.deadlineTimer != nil {
+		s.deadlineTimer.Stop()
+	}
+	s.timerMu.Unlock()
+}
+
 func (s *JSSession) pauseWatchdog() {
 	s.timerMu.Lock()
-	if s.activeTimer != nil {
-		s.activeTimer.Stop()
+	if s.deadlineTimer != nil {
+		s.deadlineTimer.Stop()
 	}
 	s.timerMu.Unlock()
 }
@@ -88,9 +250,15 @@ func (s *JSSession) resumeWatchdog() {
 		dur = 30 * time.Second
 	}
 	s.Deadline = time.Now().Add(dur)
-	if s.activeVM != nil {
-		vm := s.activeVM
-		s.activeTimer = time.AfterFunc(dur, func() { vm.Interrupt(ErrScriptTimeout) })
+	s.timedOut = false
+	if len(s.activeVMs) > 0 {
+		if s.deadlineTimer == nil {
+			s.deadlineTimer = time.AfterFunc(dur, func() {
+				s.interruptAllActive(ErrScriptTimeout)
+			})
+		} else {
+			s.deadlineTimer.Reset(dur)
+		}
 	}
 	s.timerMu.Unlock()
 }
@@ -125,12 +293,9 @@ func (s *JSSession) LastFetchError() error {
 }
 
 func (s *JSSession) interruptActiveIfCancelled() {
-	if ctxErr := s.Ctx.Err(); ctxErr != nil {
-		s.timerMu.Lock()
-		vm := s.activeVM
-		s.timerMu.Unlock()
-		if vm != nil {
-			vm.Interrupt(ctxErr)
+	if s.Ctx != nil {
+		if ctxErr := s.Ctx.Err(); ctxErr != nil {
+			s.interruptAllActive(ctxErr)
 		}
 	}
 }
@@ -154,7 +319,7 @@ func (s *JSSession) FetchHTTP(req netx.Request) (*netx.Response, error) {
 func (s *JSSession) SourceHeaderMap() map[string]string {
 	out := make(map[string]string)
 	raw := strings.TrimSpace(s.Source.Header)
-	if raw == "" || s.inHeaderEval {
+	if raw == "" {
 		return out
 	}
 	if strings.HasPrefix(raw, "@js:") || strings.HasPrefix(strings.ToLower(raw), "<js>") {
@@ -164,9 +329,7 @@ func (s *JSSession) SourceHeaderMap() map[string]string {
 				code = code[4:end]
 			}
 		}
-		s.inHeaderEval = true
-		val, err := s.Eval(code, nil, true)
-		s.inHeaderEval = false
+		val, err := s.evalInternal(code, nil, nil, true, true)
 		if err != nil {
 			return out
 		}
@@ -207,53 +370,52 @@ func (s *JSSession) LoginHeaderMap() map[string]string {
 }
 
 func (s *JSSession) Eval(code string, bindings map[string]any, includeJSLib bool) (any, error) {
-	return s.evalInternal(code, bindings, nil, includeJSLib)
+	return s.evalInternal(code, bindings, nil, includeJSLib, false)
 }
 
 func (s *JSSession) EvalWithRule(code string, bindings map[string]any, rc *RuleContext) (any, error) {
-	return s.evalInternal(code, bindings, rc, true)
+	return s.evalInternal(code, bindings, rc, true, false)
 }
 
-func (s *JSSession) evalInternal(code string, bindings map[string]any, rc *RuleContext, includeJSLib bool) (any, error) {
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
-		return "", nil
+func (s *JSSession) translateGojaErr(err error) error {
+	if err == nil {
+		return nil
 	}
-	remaining := time.Until(s.Deadline)
-	if remaining <= 0 {
-		return nil, ErrScriptTimeout
+	var intr *goja.InterruptedError
+	if errors.As(err, &intr) {
+		if s.Ctx != nil && errors.Is(s.Ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
+		return ErrScriptTimeout
 	}
+	return err
+}
+
+func (s *JSSession) acquireVM(includeJSLib bool) (*pooledVM, error) {
+	jsLib := ""
+	if includeJSLib {
+		jsLib = strings.TrimSpace(s.Source.JSLib)
+	}
+	needJSLib := jsLib != ""
+
+	s.vmMu.Lock()
+	for i := len(s.idleVMs) - 1; i >= 0; i-- {
+		if s.idleVMs[i].hasJSLib == needJSLib {
+			pvm := s.idleVMs[i]
+			last := len(s.idleVMs) - 1
+			s.idleVMs[i] = s.idleVMs[last]
+			s.idleVMs[last] = nil
+			s.idleVMs = s.idleVMs[:last]
+			s.vmMu.Unlock()
+			return pvm, nil
+		}
+	}
+	s.vmMu.Unlock()
 
 	vm := goja.New()
-	timer := time.AfterFunc(remaining, func() { vm.Interrupt(ErrScriptTimeout) })
-	s.timerMu.Lock()
-	prevVM := s.activeVM
-	prevTimer := s.activeTimer
-	s.activeVM = vm
-	s.activeTimer = timer
-	s.timerMu.Unlock()
-	defer func() {
-		s.timerMu.Lock()
-		if s.activeTimer != nil {
-			s.activeTimer.Stop()
-		}
-		s.activeVM = prevVM
-		s.activeTimer = prevTimer
-		s.timerMu.Unlock()
-	}()
-
-	doneCh := make(chan struct{})
-	defer close(doneCh)
-	go func() {
-		select {
-		case <-s.Ctx.Done():
-			vm.Interrupt(s.Ctx.Err())
-		case <-doneCh:
-		}
-	}()
-
+	pvm := &pooledVM{vm: vm, hasJSLib: needJSLib}
 	packagesObj, javaLangObj, javaUtilObj := s.buildPackagesObject(vm)
-	javaObj := s.buildJavaObject(vm, rc, javaLangObj, javaUtilObj)
+	javaObj := s.buildJavaObject(pvm, javaLangObj, javaUtilObj)
 	sourceObj := s.buildSourceObject(vm)
 	cookieObj := s.buildCookieObject(vm)
 	cacheObj := s.buildCacheObject(vm)
@@ -285,12 +447,88 @@ func (s *JSSession) evalInternal(code string, bindings map[string]any, rc *RuleC
 		"log": func(args ...any) {}, "warn": func(args ...any) {}, "error": func(args ...any) {},
 	})
 
+	if needJSLib {
+		libProg, err := compileJSLibProgram(jsLib)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.registerActiveVM(vm); err != nil {
+			return nil, err
+		}
+		_, runErr := vm.RunProgram(libProg)
+		s.unregisterActiveVM(vm)
+		if runErr != nil {
+			return nil, s.translateGojaErr(runErr)
+		}
+	}
+	return pvm, nil
+}
+
+func (s *JSSession) releaseVM(pvm *pooledVM) {
+	if pvm == nil {
+		return
+	}
+	pvm.rc = nil
+	pvm.currentContent = nil
+	pvm.inHeaderEval = false
+	s.vmMu.Lock()
+	if len(s.idleVMs) < 8 {
+		s.idleVMs = append(s.idleVMs, pvm)
+	}
+	s.vmMu.Unlock()
+}
+
+func (s *JSSession) evalInternal(code string, bindings map[string]any, rc *RuleContext, includeJSLib, isHeaderEval bool) (any, error) {
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return "", nil
+	}
+
+	snippetProg, err := compileSnippetProgram(trimmed)
+	if err != nil {
+		return nil, err
+	}
+
+	pvm, err := s.acquireVM(includeJSLib)
+	if err != nil {
+		return nil, err
+	}
+
+	vm := pvm.vm
+	if err := s.registerActiveVM(vm); err != nil {
+		return nil, err
+	}
+	reuse := false
+	defer func() {
+		s.unregisterActiveVM(vm)
+		if reuse {
+			s.releaseVM(pvm)
+		}
+	}()
+
+	for _, prevKey := range pvm.lastBindingKeys {
+		if prevKey == "baseUrl" {
+			continue
+		}
+		_ = vm.Set(prevKey, goja.Undefined())
+	}
+	_ = vm.Set("baseUrl", s.Source.BookSourceURL)
+	pvm.lastBindingKeys = pvm.lastBindingKeys[:0]
+	pvm.rc = rc
+	if rc != nil {
+		pvm.currentContent = rc.Content
+	} else {
+		pvm.currentContent = nil
+	}
+	pvm.inHeaderEval = isHeaderEval
+
 	var bookSync func()
 	var chapSync func()
 	hasResultKey := false
 	var initResultVal goja.Value
 
 	for k, v := range bindings {
+		pvm.lastBindingKeys = append(pvm.lastBindingKeys, k)
 		switch x := v.(type) {
 		case *BookContext:
 			if x != nil {
@@ -323,15 +561,7 @@ func (s *JSSession) evalInternal(code string, bindings map[string]any, rc *RuleC
 		}
 	}
 
-	fullCode := trimmed
-	if includeJSLib && strings.TrimSpace(s.Source.JSLib) != "" {
-		fullCode = strings.TrimSpace(s.Source.JSLib) + "\n;\n" + trimmed
-	}
-
-	val, err := vm.RunString(fullCode)
-	if err != nil && isReturnSyntaxErr(err) {
-		val, err = vm.RunString("(function(){\n" + fullCode + "\n}).call(this)")
-	}
+	val, runErr := vm.RunProgram(snippetProg)
 
 	if bookSync != nil {
 		bookSync()
@@ -340,17 +570,11 @@ func (s *JSSession) evalInternal(code string, bindings map[string]any, rc *RuleC
 		chapSync()
 	}
 
-	if err != nil {
-		var intr *goja.InterruptedError
-		if errors.As(err, &intr) {
-			if errors.Is(s.Ctx.Err(), context.Canceled) {
-				return nil, context.Canceled
-			}
-			return nil, ErrScriptTimeout
-		}
-		return nil, err
+	if runErr != nil {
+		return nil, s.translateGojaErr(runErr)
 	}
 
+	reuse = true
 	if hasResultKey && (val == nil || goja.IsUndefined(val)) {
 		curRes := vm.Get("result")
 		if curRes != nil && !goja.IsUndefined(curRes) && curRes != initResultVal {
@@ -543,13 +767,15 @@ func parseJSHeaderArg(v any) map[string]string {
 	return out
 }
 
-func (s *JSSession) doScriptHTTP(method, rawURL, body string, hdrArg any) (*StrResponse, error) {
-	if ctxErr := s.Ctx.Err(); ctxErr != nil {
-		s.RecordFetchError(ctxErr)
-		s.interruptActiveIfCancelled()
-		return nil, ctxErr
+func (s *JSSession) doScriptHTTP(method, rawURL, body string, hdrArg any, skipSourceHeader bool) (*StrResponse, error) {
+	if s.Ctx != nil {
+		if ctxErr := s.Ctx.Err(); ctxErr != nil {
+			s.RecordFetchError(ctxErr)
+			s.interruptActiveIfCancelled()
+			return nil, ctxErr
+		}
 	}
-	au, err := NewAnalyzeURL(s, rawURL, s.Source.BookSourceURL, "", 1)
+	au, err := newAnalyzeURL(s, rawURL, s.Source.BookSourceURL, "", 1, skipSourceHeader)
 	if err != nil {
 		s.RecordFetchError(err)
 		return nil, err
@@ -640,15 +866,12 @@ func (s *JSSession) invokeBrowser(vm *goja.Runtime, rawURL, title string, isAwai
 	return buildStrResponseJS(vm, resp)
 }
 
-func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangObj, javaUtilObj *goja.Object) *goja.Object {
+func (s *JSSession) buildJavaObject(pvm *pooledVM, javaLangObj, javaUtilObj *goja.Object) *goja.Object {
+	vm := pvm.vm
 	obj := vm.NewObject()
-	var currentContent any
-	if rc != nil {
-		currentContent = rc.Content
-	}
 
 	_ = obj.Set("ajax", func(u string) string {
-		resp, err := s.doScriptHTTP("", u, "", nil)
+		resp, err := s.doScriptHTTP("", u, "", nil, pvm.inHeaderEval)
 		if err != nil {
 			s.Log("java.ajax 失败: " + err.Error())
 			return ""
@@ -656,13 +879,54 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 		return resp.Body
 	})
 	_ = obj.Set("ajaxAll", func(urls []string) []*goja.Object {
-		out := make([]*goja.Object, 0, len(urls))
-		for _, u := range urls {
-			resp, err := s.doScriptHTTP("", u, "", nil)
+		if len(urls) == 0 {
+			return []*goja.Object{}
+		}
+		if len(urls) == 1 {
+			resp, err := s.doScriptHTTP("", urls[0], "", nil, pvm.inHeaderEval)
 			if err != nil {
-				out = append(out, buildStrResponseJS(vm, &StrResponse{URL: u, Code: 500, Body: err.Error(), Headers: map[string]string{}}))
+				return []*goja.Object{buildStrResponseJS(vm, &StrResponse{URL: urls[0], Code: 500, Body: err.Error(), Headers: map[string]string{}})}
+			}
+			return []*goja.Object{buildStrResponseJS(vm, resp)}
+		}
+		type ajaxRes struct {
+			resp *StrResponse
+			err  error
+		}
+		results := make([]ajaxRes, len(urls))
+		limit := 6
+		if len(urls) < limit {
+			limit = len(urls)
+		}
+		sem := make(chan struct{}, limit)
+		var wg sync.WaitGroup
+		skipHdr := pvm.inHeaderEval
+		for i, u := range urls {
+			wg.Add(1)
+			go func(idx int, target string) {
+				defer wg.Done()
+				if s.Ctx != nil {
+					select {
+					case sem <- struct{}{}:
+					case <-s.Ctx.Done():
+						results[idx] = ajaxRes{err: s.Ctx.Err()}
+						return
+					}
+				} else {
+					sem <- struct{}{}
+				}
+				defer func() { <-sem }()
+				resp, err := s.doScriptHTTP("", target, "", nil, skipHdr)
+				results[idx] = ajaxRes{resp: resp, err: err}
+			}(i, u)
+		}
+		wg.Wait()
+		out := make([]*goja.Object, len(urls))
+		for i, r := range results {
+			if r.err != nil {
+				out[i] = buildStrResponseJS(vm, &StrResponse{URL: urls[i], Code: 500, Body: r.err.Error(), Headers: map[string]string{}})
 			} else {
-				out = append(out, buildStrResponseJS(vm, resp))
+				out[i] = buildStrResponseJS(vm, r.resp)
 			}
 		}
 		return out
@@ -672,7 +936,7 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 		if len(hdr) > 0 {
 			h = hdr[0]
 		}
-		resp, err := s.doScriptHTTP("", u, "", h)
+		resp, err := s.doScriptHTTP("", u, "", h, pvm.inHeaderEval)
 		if err != nil {
 			return buildStrResponseJS(vm, &StrResponse{URL: u, Code: 500, Body: err.Error(), Headers: map[string]string{}})
 		}
@@ -683,7 +947,7 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 		if len(hdr) > 0 {
 			h = hdr[0]
 		}
-		resp, err := s.doScriptHTTP(http.MethodPost, u, body, h)
+		resp, err := s.doScriptHTTP(http.MethodPost, u, body, h, pvm.inHeaderEval)
 		if err != nil {
 			return buildStrResponseJS(vm, &StrResponse{URL: u, Code: 500, Body: err.Error(), Headers: map[string]string{}})
 		}
@@ -694,7 +958,7 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 		if len(hdr) > 0 {
 			h = hdr[0]
 		}
-		resp, err := s.doScriptHTTP(http.MethodHead, u, "", h)
+		resp, err := s.doScriptHTTP(http.MethodHead, u, "", h, pvm.inHeaderEval)
 		if err != nil {
 			return buildStrResponseJS(vm, &StrResponse{URL: u, Code: 500, Body: err.Error(), Headers: map[string]string{}})
 		}
@@ -706,20 +970,24 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 		}
 		if len(call.Arguments) >= 2 {
 			u := call.Arguments[0].String()
-			resp, err := s.doScriptHTTP(http.MethodGet, u, "", call.Arguments[1].Export())
+			resp, err := s.doScriptHTTP(http.MethodGet, u, "", call.Arguments[1].Export(), pvm.inHeaderEval)
 			if err != nil {
 				return buildStrResponseJS(vm, &StrResponse{URL: u, Code: 500, Body: err.Error(), Headers: map[string]string{}})
 			}
 			return buildStrResponseJS(vm, resp)
 		}
 		key := call.Arguments[0].String()
+		rc := pvm.rc
 		if rc != nil && rc.Chapter != nil && rc.Chapter.Variable[key] != "" {
 			return vm.ToValue(rc.Chapter.Variable[key])
 		}
 		if rc != nil && rc.Book != nil && rc.Book.Variable[key] != "" {
 			return vm.ToValue(rc.Book.Variable[key])
 		}
-		if v, ok := s.vars[key]; ok {
+		s.mu.Lock()
+		v, ok := s.vars[key]
+		s.mu.Unlock()
+		if ok {
 			return vm.ToValue(v)
 		}
 		if v, ok := s.KV.Get("v_" + s.Source.BookSourceURL + "_" + key); ok {
@@ -729,7 +997,10 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 	})
 	_ = obj.Set("put", func(k string, v any) string {
 		str := fmt.Sprint(v)
+		s.mu.Lock()
 		s.vars[k] = str
+		s.mu.Unlock()
+		rc := pvm.rc
 		if rc != nil && rc.Chapter != nil {
 			if rc.Chapter.Variable == nil {
 				rc.Chapter.Variable = make(map[string]string)
@@ -744,38 +1015,38 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 		return str
 	})
 	_ = obj.Set("setContent", func(content any, base ...string) {
-		currentContent = content
-		if rc != nil {
-			rc.Content = content
+		pvm.currentContent = content
+		if pvm.rc != nil {
+			pvm.rc.Content = content
 			if len(base) > 0 && base[0] != "" {
-				rc.BaseURL = base[0]
+				pvm.rc.BaseURL = base[0]
 			}
 		}
 	})
 	_ = obj.Set("getString", func(rule string, isURL ...bool) string {
-		ctx := rc
+		ctx := pvm.rc
 		if ctx == nil {
-			ctx = NewRuleContext(s, currentContent, s.Source.BookSourceURL, nil, nil)
+			ctx = NewRuleContext(s, pvm.currentContent, s.Source.BookSourceURL, nil, nil)
 		} else {
-			ctx = ctx.CloneWithContent(currentContent)
+			ctx = ctx.CloneWithContent(pvm.currentContent)
 		}
 		return ctx.GetString(rule, len(isURL) > 0 && isURL[0])
 	})
 	_ = obj.Set("getStringList", func(rule string, isURL ...bool) []string {
-		ctx := rc
+		ctx := pvm.rc
 		if ctx == nil {
-			ctx = NewRuleContext(s, currentContent, s.Source.BookSourceURL, nil, nil)
+			ctx = NewRuleContext(s, pvm.currentContent, s.Source.BookSourceURL, nil, nil)
 		} else {
-			ctx = ctx.CloneWithContent(currentContent)
+			ctx = ctx.CloneWithContent(pvm.currentContent)
 		}
 		return ctx.GetStringList(rule, len(isURL) > 0 && isURL[0])
 	})
 	_ = obj.Set("getElements", func(rule string) []any {
-		ctx := rc
+		ctx := pvm.rc
 		if ctx == nil {
-			ctx = NewRuleContext(s, currentContent, s.Source.BookSourceURL, nil, nil)
+			ctx = NewRuleContext(s, pvm.currentContent, s.Source.BookSourceURL, nil, nil)
 		} else {
-			ctx = ctx.CloneWithContent(currentContent)
+			ctx = ctx.CloneWithContent(pvm.currentContent)
 		}
 		return ctx.GetElements(rule)
 	})
@@ -878,7 +1149,13 @@ func (s *JSSession) buildJavaObject(vm *goja.Runtime, rc *RuleContext, javaLangO
 		res, _ := fn(goja.Undefined())
 		return res
 	})
-	_ = obj.Set("tick", func(name string) int { cur := s.tickCounters[name]; s.tickCounters[name] = cur + 1; return cur })
+	_ = obj.Set("tick", func(name string) int {
+		s.mu.Lock()
+		cur := s.tickCounters[name]
+		s.tickCounters[name] = cur + 1
+		s.mu.Unlock()
+		return cur
+	})
 	_ = obj.Set("log", func(v any) any { s.Log(toString(v)); return v })
 	_ = obj.Set("logType", func(v any) { s.Log(fmt.Sprintf("%T", v)) })
 	_ = obj.Set("toast", func(v any) { s.AddToast(toString(v)) })

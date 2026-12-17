@@ -11,12 +11,15 @@ import (
 	"github.com/jackma15115/relay-legado/internal/store"
 )
 
+const maxConcurrentPerSource = 4
+
 type sourceSlot struct {
-	mu       sync.Mutex
+	sem      chan struct{}
+	rateMu   sync.Mutex
 	nextSlot time.Time
 }
 
-// Runner 负责按书源串行化执行、每源出站限流、SSRF 策略注入与状态增量持久化。
+// Runner 负责按书源有界并发调度、每源出站限流、SSRF 策略注入与状态增量持久化。
 type Runner struct {
 	cfg   *config.Config
 	store *store.Store
@@ -49,7 +52,9 @@ func (r *Runner) slotFor(sourceID string) *sourceSlot {
 	defer r.mu.Unlock()
 	s, ok := r.slots[sourceID]
 	if !ok {
-		s = &sourceSlot{}
+		s = &sourceSlot{
+			sem: make(chan struct{}, maxConcurrentPerSource),
+		}
 		r.slots[sourceID] = s
 	}
 	return s
@@ -91,8 +96,12 @@ func RunTaskWithOptions[T any](
 	fn func(session *legado.JSSession) (*legado.ExecutionResult[T], error),
 ) (*legado.ExecutionResult[T], error) {
 	slot := r.slotFor(managed.ID)
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	select {
+	case slot.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-slot.sem }()
 
 	set := r.cfg.Snapshot()
 	intervalMS := set.DefaultIntervalMS
@@ -113,12 +122,20 @@ func RunTaskWithOptions[T any](
 
 	fetcher := func(fctx context.Context, req netx.Request) (*netx.Response, error) {
 		if interval > 0 {
-			if wait := time.Until(slot.nextSlot); wait > 0 {
+			slot.rateMu.Lock()
+			now := time.Now()
+			scheduled := slot.nextSlot
+			if now.After(scheduled) {
+				scheduled = now
+			}
+			slot.nextSlot = scheduled.Add(interval)
+			wait := scheduled.Sub(now)
+			slot.rateMu.Unlock()
+			if wait > 0 {
 				if err := waitWithCtx(fctx, wait); err != nil {
 					return nil, err
 				}
 			}
-			slot.nextSlot = time.Now().Add(interval)
 		}
 		return netx.Fetch(fctx, req, policy)
 	}
@@ -131,6 +148,7 @@ func RunTaskWithOptions[T any](
 	defer cancel()
 
 	session := legado.NewJSSession(taskCtx, r.cfg.ExecTimeout, managed.Source, jar, kv, deviceID, fetcher)
+	defer session.Close()
 	session.BrowserHandler = opts.BrowserHandler
 	res, err := fn(session)
 	r.stats.RecordExec(err)

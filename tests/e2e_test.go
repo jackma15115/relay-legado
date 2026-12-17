@@ -7,11 +7,13 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1099,4 +1101,223 @@ func TestCustomDisplayNameHidesUpstreamName(t *testing.T) {
 
 	ts2, _ := newTestRelayServer(t, dataDir, 0)
 	checkNoLeak(ts2.URL, "精选小说", "精选,自建")
+}
+
+func TestConcurrencySingleflightVMReuseAndAjaxAll(t *testing.T) {
+	var coalesceCalls atomic.Int32
+	var cancelSafeCalls atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			items := make([]map[string]any, 0, 200)
+			for i := 0; i < 200; i++ {
+				items = append(items, map[string]any{
+					"id":     fmt.Sprintf("bk-%d", i),
+					"title":  fmt.Sprintf("高并发测试书 %d", i),
+					"author": "测试作者",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case "/ch/slow":
+			time.Sleep(350 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": "慢速章节内容"})
+		case "/ch/fast1", "/ch/fast2":
+			time.Sleep(15 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": "快速章节-" + r.URL.Path})
+		case "/ch/coalesce":
+			coalesceCalls.Add(1)
+			time.Sleep(180 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": "单飞合并正文"})
+		case "/ch/cancel-safe":
+			cancelSafeCalls.Add(1)
+			time.Sleep(180 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": "部分取消安全正文"})
+		case "/part":
+			time.Sleep(110 * time.Millisecond)
+			_, _ = w.Write([]byte("P" + r.URL.Query().Get("n")))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	ts, _ := newTestRelayServer(t, t.TempDir(), 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "并发与VM复用测试源",
+		"jsLib":          `const LIB_PREFIX = "pfx_"; function wrapId(x) { return LIB_PREFIX + x; }`,
+		"header":         `@js:JSON.stringify({"X-Test-Header": wrapId("hdr")})`,
+		"searchUrl":      upstream.URL + "/search?q={{key}}",
+		"ruleSearch": map[string]any{
+			"bookList": "$.items",
+			"name":     "$.title",
+			"author":   "$.author",
+			// 刻意在每条循环中使用 let / const，验证复用 Goja VM 时不会发生 Identifier already declared
+			"bookUrl": `<js>let a = result.id; const b = wrapId(a); result = source.getKey() + "/book/" + b;</js>`,
+		},
+		"ruleContent": map[string]any{
+			"content": `<js>
+let u = String(baseUrl || "");
+if (u.indexOf("/ch/multi") >= 0) {
+  let urls = [
+    source.getKey() + "/part?n=1",
+    source.getKey() + "/part?n=2",
+    source.getKey() + "/part?n=3",
+    source.getKey() + "/part?n=4"
+  ];
+  let list = java.ajaxAll(urls);
+  let out = [];
+  for (let i = 0; i < list.length; i++) { out.push(list[i].body()); }
+  result = out.join("-");
+} else {
+  let obj = JSON.parse(result);
+  result = obj.content;
+}
+</js>`,
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d %v", impResp.StatusCode, impBody)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 验证 200 条带 let/const 的搜索结果在复用 VM 下全部解析成功，且支持 gzip 压缩传输
+	gzClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	gzReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/search?source="+sourceID+"&q=bench", nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip")
+	gzResp, err := gzClient.Do(gzReq)
+	if err != nil {
+		t.Fatalf("gzip search req failed: %v", err)
+	}
+	gzRaw, _ := io.ReadAll(gzResp.Body)
+	gzResp.Body.Close()
+	if gzResp.StatusCode != http.StatusOK || gzResp.Header.Get("Content-Encoding") != "gzip" || len(gzRaw) == 0 {
+		t.Fatalf("expected gzipped /api/v1/search response, status=%d ce=%q bytes=%d", gzResp.StatusCode, gzResp.Header.Get("Content-Encoding"), len(gzRaw))
+	}
+
+	sResp, sBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=bench", nil)
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("search failed: %d %v", sResp.StatusCode, sBody)
+	}
+	items := sBody["data"].([]any)
+	if len(items) != 200 {
+		t.Fatalf("expected 200 books, got %d", len(items))
+	}
+	firstURL := items[0].(map[string]any)["bookUrl"].(string)
+	lastURL := items[199].(map[string]any)["bookUrl"].(string)
+	if !strings.HasSuffix(firstURL, "/book/pfx_bk-0") || !strings.HasSuffix(lastURL, "/book/pfx_bk-199") {
+		t.Fatalf("unexpected bookUrls from pooled VM: first=%q last=%q", firstURL, lastURL)
+	}
+
+	// 2. 验证同书源并发非阻塞：慢章节不会阻塞后发出的两个快章节
+	var wg sync.WaitGroup
+	var slowDur, fast1Dur, fast2Dur time.Duration
+	var slowErr, fast1Err, fast2Err error
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		r, b := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ch/slow"), nil)
+		slowDur = time.Since(st)
+		if r.StatusCode != http.StatusOK || b["ok"] != true {
+			slowErr = fmt.Errorf("slow failed: %d %v", r.StatusCode, b)
+		}
+	}()
+	time.Sleep(25 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		r, b := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ch/fast1"), nil)
+		fast1Dur = time.Since(st)
+		if r.StatusCode != http.StatusOK || b["ok"] != true {
+			fast1Err = fmt.Errorf("fast1 failed: %d %v", r.StatusCode, b)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		r, b := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ch/fast2"), nil)
+		fast2Dur = time.Since(st)
+		if r.StatusCode != http.StatusOK || b["ok"] != true {
+			fast2Err = fmt.Errorf("fast2 failed: %d %v", r.StatusCode, b)
+		}
+	}()
+	wg.Wait()
+	if slowErr != nil || fast1Err != nil || fast2Err != nil {
+		t.Fatalf("concurrent content errors: slow=%v fast1=%v fast2=%v", slowErr, fast1Err, fast2Err)
+	}
+	if fast1Dur >= 250*time.Millisecond || fast2Dur >= 250*time.Millisecond {
+		t.Fatalf("head-of-line blocking detected: slow=%v fast1=%v fast2=%v", slowDur, fast1Dur, fast2Dur)
+	}
+
+	// 3. 验证 singleflight 并发去重合并：4 个相同冷请求只回源 1 次
+	const nCoalesce = 4
+	var cwg sync.WaitGroup
+	cErrs := make([]error, nCoalesce)
+	for i := 0; i < nCoalesce; i++ {
+		cwg.Add(1)
+		go func(idx int) {
+			defer cwg.Done()
+			r, b := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ch/coalesce"), nil)
+			if r.StatusCode != http.StatusOK || b["data"].(map[string]any)["content"] != "单飞合并正文" {
+				cErrs[idx] = fmt.Errorf("coalesce[%d] bad resp: %d %v", idx, r.StatusCode, b)
+			}
+		}(i)
+	}
+	cwg.Wait()
+	for _, err := range cErrs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := coalesceCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to hit upstream once, got %d", got)
+	}
+
+	// 4. 验证 singleflight 部分取消安全：调用方 1 中途取消，不会打断同 key 的调用方 2
+	var swg sync.WaitGroup
+	var survivorOK bool
+	swg.Add(2)
+	go func() {
+		defer swg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ch/cancel-safe"), nil)
+		_, _ = http.DefaultClient.Do(req)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		defer swg.Done()
+		r, b := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ch/cancel-safe"), nil)
+		if r.StatusCode == http.StatusOK && b["data"].(map[string]any)["content"] == "部分取消安全正文" {
+			survivorOK = true
+		}
+	}()
+	swg.Wait()
+	if !survivorOK {
+		t.Fatal("surviving singleflight waiter failed after sibling cancelled")
+	}
+	if got := cancelSafeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream call for shared flight, got %d", got)
+	}
+
+	// 5. 验证 java.ajaxAll 并发执行与结果保序
+	stMulti := time.Now()
+	mResp, mBody := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape("data:text/plain,/ch/multi"), nil)
+	multiDur := time.Since(stMulti)
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("ajaxAll failed: %d %v", mResp.StatusCode, mBody)
+	}
+	if got := mBody["data"].(map[string]any)["content"].(string); got != "P1-P2-P3-P4" {
+		t.Fatalf("ajaxAll order mismatch: got %q, want P1-P2-P3-P4", got)
+	}
+	if multiDur >= 340*time.Millisecond {
+		t.Fatalf("ajaxAll did not run concurrently: 4x110ms took %v", multiDur)
+	}
 }

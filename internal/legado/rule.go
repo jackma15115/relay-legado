@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/antchfx/htmlquery"
@@ -157,9 +158,61 @@ type ruleStep struct {
 	code string
 }
 
-var jsTagRe = regexp.MustCompile(`(?is)<js>([\s\S]*?)</js>`)
+var (
+	jsTagRe = regexp.MustCompile(`(?is)<js>([\s\S]*?)</js>`)
+
+	exprCacheMu  sync.RWMutex
+	jpExprCache  = make(map[string]jp.Expr)
+	reExprCache  = make(map[string]*regexp.Regexp)
+	maxExprCache = 512
+)
+
+func getCachedJSONPath(expr string) (jp.Expr, error) {
+	exprCacheMu.RLock()
+	if p, ok := jpExprCache[expr]; ok {
+		exprCacheMu.RUnlock()
+		return p, nil
+	}
+	exprCacheMu.RUnlock()
+
+	p, err := jp.ParseString(expr)
+	if err != nil {
+		return nil, err
+	}
+	exprCacheMu.Lock()
+	if len(jpExprCache) >= maxExprCache {
+		jpExprCache = make(map[string]jp.Expr, maxExprCache/2)
+	}
+	jpExprCache[expr] = p
+	exprCacheMu.Unlock()
+	return p, nil
+}
+
+func getCachedRegexp(pat string) (*regexp.Regexp, error) {
+	exprCacheMu.RLock()
+	if re, ok := reExprCache[pat]; ok {
+		exprCacheMu.RUnlock()
+		return re, nil
+	}
+	exprCacheMu.RUnlock()
+
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	exprCacheMu.Lock()
+	if len(reExprCache) >= maxExprCache {
+		reExprCache = make(map[string]*regexp.Regexp, maxExprCache/2)
+	}
+	reExprCache[pat] = re
+	exprCacheMu.Unlock()
+	return re, nil
+}
 
 func splitRuleSteps(rule string) []ruleStep {
+	if !strings.Contains(rule, "@js:") && (!strings.Contains(rule, "<") || !strings.Contains(strings.ToLower(rule), "<js>")) {
+		return []ruleStep{{isJS: false, code: rule}}
+	}
 	var steps []ruleStep
 	cur := rule
 	for {
@@ -331,7 +384,7 @@ func splitRegexSuffix(rule string) (mainRule, pat, rep string, firstOnly bool) {
 }
 
 func applyRegexReplace(val any, pat, rep string, firstOnly bool) any {
-	re, err := regexp.Compile(pat)
+	re, err := getCachedRegexp(pat)
 	if err != nil {
 		return val
 	}
@@ -374,7 +427,7 @@ func evalSingleRule(content any, rule string, asList bool) any {
 	}
 
 	if strings.HasPrefix(rule, ":") {
-		re, err := regexp.Compile(rule[1:])
+		re, err := getCachedRegexp(rule[1:])
 		if err != nil {
 			return nil
 		}
@@ -448,7 +501,22 @@ func evalJSONPath(content any, expr string, asList bool) any {
 	if !ok {
 		return nil
 	}
-	parsed, err := jp.ParseString(expr)
+	if strings.HasPrefix(expr, "$.") && len(expr) > 2 && !strings.ContainsAny(expr[2:], ".[]*@?,()") {
+		if m, isMap := data.(map[string]any); isMap {
+			val, exists := m[expr[2:]]
+			if !exists {
+				return nil
+			}
+			if asList {
+				if arr, ok := val.([]any); ok {
+					return arr
+				}
+				return []any{val}
+			}
+			return val
+		}
+	}
+	parsed, err := getCachedJSONPath(expr)
 	if err != nil {
 		return nil
 	}

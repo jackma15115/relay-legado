@@ -190,6 +190,10 @@ type AnalyzeURL struct {
 }
 
 func NewAnalyzeURL(session *JSSession, ruleURL, baseURL, key string, page int) (*AnalyzeURL, error) {
+	return newAnalyzeURL(session, ruleURL, baseURL, key, page, false)
+}
+
+func newAnalyzeURL(session *JSSession, ruleURL, baseURL, key string, page int, skipSourceHeader bool) (*AnalyzeURL, error) {
 	if baseURL == "" {
 		baseURL = session.Source.BookSourceURL
 	}
@@ -206,8 +210,10 @@ func NewAnalyzeURL(session *JSSession, ruleURL, baseURL, key string, page int) (
 		Session: session,
 	}
 
-	for k, v := range session.SourceHeaderMap() {
-		au.Headers[k] = v
+	if !skipSourceHeader {
+		for k, v := range session.SourceHeaderMap() {
+			au.Headers[k] = v
+		}
 	}
 	for k, v := range session.LoginHeaderMap() {
 		au.Headers[k] = v

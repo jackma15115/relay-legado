@@ -1,9 +1,11 @@
 package netx
 
 import (
+	"compress/gzip"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -41,5 +43,45 @@ func TestSSRFIPBlockingAndRedirectCheck(t *testing.T) {
 		DefaultTimeout:      5 * time.Second,
 	}); err == nil {
 		t.Fatal("expected SSRF block on 302 redirect to metadata IP")
+	}
+}
+
+func TestPooledKeepAliveConnectionReuse(t *testing.T) {
+	var mu sync.Mutex
+	seenAddrs := make(map[string]int)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenAddrs[r.RemoteAddr]++
+		mu.Unlock()
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		gz := gzip.NewWriter(w)
+		_, _ = gz.Write([]byte("pooled-keepalive-ok"))
+		_ = gz.Close()
+	}))
+	defer ts.Close()
+
+	policy := SSRFPolicy{
+		AllowPrivateNets: true,
+		MaxResponseBytes: 1 << 20,
+		DefaultTimeout:   5 * time.Second,
+	}
+	for i := 0; i < 5; i++ {
+		resp, err := Fetch(context.Background(), Request{
+			URL: ts.URL + "/ping", Method: http.MethodGet, FollowRedirects: true,
+		}, policy)
+		if err != nil {
+			t.Fatalf("fetch %d failed: %v", i, err)
+		}
+		if string(resp.Body) != "pooled-keepalive-ok" {
+			t.Fatalf("unexpected body: %q", string(resp.Body))
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenAddrs) != 1 {
+		t.Fatalf("expected all 5 requests to reuse 1 keep-alive TCP connection, saw %d: %v", len(seenAddrs), seenAddrs)
 	}
 }

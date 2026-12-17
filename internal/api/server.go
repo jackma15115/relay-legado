@@ -1,9 +1,12 @@
 package api
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -64,13 +67,84 @@ type ChapterItem struct {
 	IsVip         bool   `json:"isVip,omitempty"`
 }
 
+type flightCall struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	val     any
+	err     error
+}
+
+// flightGroup 合并同 key 并发回源请求；当所有等待者均取消时才中止底层任务。
+type flightGroup struct {
+	mu sync.Mutex
+	m  map[string]*flightCall
+}
+
+func (g *flightGroup) Do(reqCtx context.Context, key string, fn func(ctx context.Context) (any, error)) (any, error) {
+	if err := reqCtx.Err(); err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[string]*flightCall)
+	}
+	if c, ok := g.m[key]; ok {
+		c.waiters++
+		g.mu.Unlock()
+		return g.wait(reqCtx, key, c)
+	}
+	fctx, cancel := context.WithCancel(context.Background())
+	c := &flightCall{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
+	g.m[key] = c
+	g.mu.Unlock()
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			if g.m[key] == c {
+				delete(g.m, key)
+			}
+			g.mu.Unlock()
+			cancel()
+			close(c.done)
+		}()
+		c.val, c.err = fn(fctx)
+	}()
+
+	return g.wait(reqCtx, key, c)
+}
+
+func (g *flightGroup) wait(reqCtx context.Context, key string, c *flightCall) (any, error) {
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-reqCtx.Done():
+		g.mu.Lock()
+		c.waiters--
+		if c.waiters <= 0 {
+			if g.m[key] == c {
+				delete(g.m, key)
+			}
+			c.cancel()
+		}
+		g.mu.Unlock()
+		return nil, reqCtx.Err()
+	}
+}
+
 // Server 聚合公开 /api/v1/* 中继接口与 /admin/* 管理面板。
 type Server struct {
-	Cfg    *config.Config
-	Store  *store.Store
-	Stats  *store.Stats
-	Runner *runner.Runner
-	Admin  *admin.Handler
+	Cfg     *config.Config
+	Store   *store.Store
+	Stats   *store.Stats
+	Runner  *runner.Runner
+	Admin   *admin.Handler
+	flights flightGroup
 }
 
 func NewServer(cfg *config.Config) *Server {
@@ -84,6 +158,58 @@ func NewServer(cfg *config.Config) *Server {
 		Stats:  stats,
 		Runner: r,
 		Admin:  adm,
+	}
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		gw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gw
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gw          *gzip.Writer
+	wroteHeader bool
+	compressing bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	h := g.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Encoding", "gzip")
+	h.Add("Vary", "Accept-Encoding")
+	g.compressing = true
+	g.gw = gzipWriterPool.Get().(*gzip.Writer)
+	g.gw.Reset(g.ResponseWriter)
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if !g.compressing || g.gw == nil {
+		return g.ResponseWriter.Write(p)
+	}
+	return g.gw.Write(p)
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.gw != nil {
+		_ = g.gw.Close()
+		g.gw.Reset(io.Discard)
+		gzipWriterPool.Put(g.gw)
+		g.gw = nil
 	}
 }
 
@@ -194,6 +320,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeAPIJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "Method Not Allowed"})
 			return
+		}
+		if p != "/api/v1/asset" && r.Method == http.MethodGet && strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
+			gzw := &gzipResponseWriter{ResponseWriter: w}
+			defer gzw.Close()
+			w = gzw
 		}
 		switch p {
 		case "/api/v1/sources":
@@ -352,22 +483,32 @@ func (s *Server) getExploreKindsCached(ctx context.Context, managed store.Manage
 		s.Stats.RecordHit()
 		return v.([]legado.ExploreKind), nil
 	}
-	s.Stats.RecordMiss()
-	res, err := runner.RunTask(ctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.ExploreKind], error) {
-		return legado.ExecExploreKinds(session)
+	val, err := s.flights.Do(ctx, cacheKey, func(fctx context.Context) (any, error) {
+		if v, ok := s.Store.ExploreKindsCache.Get(cacheKey); ok {
+			s.Stats.RecordHit()
+			return v.([]legado.ExploreKind), nil
+		}
+		s.Stats.RecordMiss()
+		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.ExploreKind], error) {
+			return legado.ExecExploreKinds(session)
+		})
+		if err != nil {
+			return nil, err
+		}
+		kinds := res.Data
+		if kinds == nil {
+			kinds = []legado.ExploreKind{}
+		}
+		ttl := s.Cfg.Snapshot().CacheTTL.ExploreKinds
+		if fctx.Err() == nil && len(kinds) > 0 && !res.HasFetchError {
+			s.Store.ExploreKindsCache.Set(cacheKey, kinds, ttl)
+		}
+		return kinds, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	kinds := res.Data
-	if kinds == nil {
-		kinds = []legado.ExploreKind{}
-	}
-	ttl := s.Cfg.Snapshot().CacheTTL.ExploreKinds
-	if len(kinds) > 0 && !res.HasFetchError {
-		s.Store.ExploreKindsCache.Set(cacheKey, kinds, ttl)
-	}
-	return kinds, nil
+	return val.([]legado.ExploreKind), nil
 }
 
 func (s *Server) handleExploreKinds(w http.ResponseWriter, r *http.Request) {
@@ -390,18 +531,28 @@ func (s *Server) searchOne(ctx context.Context, base string, managed store.Manag
 		s.Stats.RecordHit()
 		return s.mapBookItems(base, managed, v.([]legado.SearchBook)), nil
 	}
-	s.Stats.RecordMiss()
-	res, err := runner.RunTask(ctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
-		return legado.ExecSearch(session, q, page)
+	val, err := s.flights.Do(ctx, cacheKey, func(fctx context.Context) (any, error) {
+		if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+			s.Stats.RecordHit()
+			return v.([]legado.SearchBook), nil
+		}
+		s.Stats.RecordMiss()
+		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
+			return legado.ExecSearch(session, q, page)
+		})
+		if err != nil {
+			return nil, err
+		}
+		ttl := s.Cfg.Snapshot().CacheTTL.Search
+		if fctx.Err() == nil && len(res.Data) > 0 && !res.HasFetchError {
+			s.Store.ResponseCache.Set(cacheKey, res.Data, ttl)
+		}
+		return res.Data, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	ttl := s.Cfg.Snapshot().CacheTTL.Search
-	if len(res.Data) > 0 && !res.HasFetchError {
-		s.Store.ResponseCache.Set(cacheKey, res.Data, ttl)
-	}
-	return s.mapBookItems(base, managed, res.Data), nil
+	return s.mapBookItems(base, managed, val.([]legado.SearchBook)), nil
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -486,19 +637,29 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 		writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items})
 		return
 	}
-	s.Stats.RecordMiss()
 
-	res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
-		return legado.ExecExplore(session, exploreURL, page)
+	val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
+		if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+			s.Stats.RecordHit()
+			return v.([]legado.SearchBook), nil
+		}
+		s.Stats.RecordMiss()
+		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
+			return legado.ExecExplore(session, exploreURL, page)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if fctx.Err() == nil && len(res.Data) > 0 && !res.HasFetchError {
+			s.Store.ResponseCache.Set(cacheKey, res.Data, s.Cfg.Snapshot().CacheTTL.Explore)
+		}
+		return res.Data, nil
 	})
 	if err != nil {
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	if len(res.Data) > 0 && !res.HasFetchError {
-		s.Store.ResponseCache.Set(cacheKey, res.Data, s.Cfg.Snapshot().CacheTTL.Explore)
-	}
-	items := s.mapBookItems(base, managed, res.Data)
+	items := s.mapBookItems(base, managed, val.([]legado.SearchBook))
 	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items})
 }
 
@@ -537,23 +698,33 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 		s.Stats.RecordHit()
 		updated = v.(legado.BookContext)
 	} else {
-		s.Stats.RecordMiss()
-		res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[legado.BookContext], error) {
-			return legado.ExecBookInfo(session, book)
+		val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
+			if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+				s.Stats.RecordHit()
+				return v.(legado.BookContext), nil
+			}
+			s.Stats.RecordMiss()
+			res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[legado.BookContext], error) {
+				return legado.ExecBookInfo(session, book)
+			})
+			if err != nil {
+				return nil, err
+			}
+			got := res.Data
+			isPoisonedDataToc := strings.HasPrefix(got.TocURL, "data:") && strings.Contains(got.TocURL, ";base64,e30=")
+			if isPoisonedDataToc {
+				return nil, errors.New("上游书籍详情返回空数据，请稍后重试")
+			}
+			if fctx.Err() == nil && !res.HasFetchError && got.TocURL != "" {
+				s.Store.ResponseCache.Set(cacheKey, got, s.Cfg.Snapshot().CacheTTL.Book)
+			}
+			return got, nil
 		})
 		if err != nil {
 			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		updated = res.Data
-		isPoisonedDataToc := strings.HasPrefix(updated.TocURL, "data:") && strings.Contains(updated.TocURL, ";base64,e30=")
-		if isPoisonedDataToc {
-			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上游书籍详情返回空数据，请稍后重试"})
-			return
-		}
-		if r.Context().Err() == nil && !res.HasFetchError && updated.TocURL != "" {
-			s.Store.ResponseCache.Set(cacheKey, updated, s.Cfg.Snapshot().CacheTTL.Book)
-		}
+		updated = val.(legado.BookContext)
 	}
 
 	ref = s.Store.Contexts.PutBook(managed.ID, updated)
@@ -621,18 +792,28 @@ func (s *Server) handleToc(w http.ResponseWriter, r *http.Request) {
 		s.Stats.RecordHit()
 		chapters = v.([]legado.SourceChapter)
 	} else {
-		s.Stats.RecordMiss()
-		res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SourceChapter], error) {
-			return legado.ExecChapterList(session, book)
+		val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
+			if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+				s.Stats.RecordHit()
+				return v.([]legado.SourceChapter), nil
+			}
+			s.Stats.RecordMiss()
+			res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SourceChapter], error) {
+				return legado.ExecChapterList(session, book)
+			})
+			if err != nil {
+				return nil, err
+			}
+			if fctx.Err() == nil && len(res.Data) > 0 && !res.HasFetchError {
+				s.Store.ResponseCache.Set(cacheKey, res.Data, s.Cfg.Snapshot().CacheTTL.Toc)
+			}
+			return res.Data, nil
 		})
 		if err != nil {
 			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		chapters = res.Data
-		if len(chapters) > 0 && !res.HasFetchError {
-			s.Store.ResponseCache.Set(cacheKey, chapters, s.Cfg.Snapshot().CacheTTL.Toc)
-		}
+		chapters = val.([]legado.SourceChapter)
 	}
 
 	base := s.resolveBaseURL(r)
@@ -699,22 +880,32 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 		s.Stats.RecordHit()
 		text = v.(string)
 	} else {
-		s.Stats.RecordMiss()
-		res, err := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[string], error) {
-			return legado.ExecContent(session, book, chapter, nextURL)
+		val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
+			if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+				s.Stats.RecordHit()
+				return v.(string), nil
+			}
+			s.Stats.RecordMiss()
+			res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[string], error) {
+				return legado.ExecContent(session, book, chapter, nextURL)
+			})
+			if err != nil {
+				return nil, err
+			}
+			got := res.Data
+			if strings.TrimSpace(got) == "" {
+				return nil, errors.New("章节正文为空，请稍后重试")
+			}
+			if fctx.Err() == nil && !res.HasFetchError {
+				s.Store.ResponseCache.Set(cacheKey, got, s.Cfg.Snapshot().CacheTTL.Content)
+			}
+			return got, nil
 		})
 		if err != nil {
 			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		text = res.Data
-		if strings.TrimSpace(text) == "" {
-			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "章节正文为空，请稍后重试"})
-			return
-		}
-		if !res.HasFetchError {
-			s.Store.ResponseCache.Set(cacheKey, text, s.Cfg.Snapshot().CacheTTL.Content)
-		}
+		text = val.(string)
 	}
 
 	writeAPIJSON(w, http.StatusOK, map[string]any{

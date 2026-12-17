@@ -781,27 +781,47 @@ func (s *Store) ApplyMutations(sourceID string, m legado.StateMutations) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.getSourceStateLocked(sourceID)
+	changed := false
 	for _, del := range m.CookiesDeleted {
-		delete(snap.Cookies, del)
+		if _, exists := snap.Cookies[del]; exists {
+			delete(snap.Cookies, del)
+			changed = true
+		}
 	}
 	for k, v := range m.CookiesSet {
-		snap.Cookies[k] = v
+		if cur, exists := snap.Cookies[k]; !exists || cur != v {
+			snap.Cookies[k] = v
+			changed = true
+		}
 	}
 	for _, del := range m.KVDeleted {
-		delete(snap.KV, del)
+		if _, exists := snap.KV[del]; exists {
+			delete(snap.KV, del)
+			changed = true
+		}
 	}
 	now := time.Now().UnixMilli()
 	for k, v := range m.KVSet {
 		if v.ExpiresAt == 0 || v.ExpiresAt > now {
-			snap.KV[k] = v
+			if cur, exists := snap.KV[k]; !exists || cur != v {
+				snap.KV[k] = v
+				changed = true
+			}
 		} else {
-			delete(snap.KV, k)
+			if _, exists := snap.KV[k]; exists {
+				delete(snap.KV, k)
+				changed = true
+			}
 		}
 	}
 	for k, v := range snap.KV {
 		if v.ExpiresAt > 0 && v.ExpiresAt <= now {
 			delete(snap.KV, k)
+			changed = true
 		}
+	}
+	if !changed {
+		return nil
 	}
 	return s.saveSourceStateLocked(sourceID, snap)
 }
