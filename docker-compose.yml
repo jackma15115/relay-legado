@@ -26,6 +26,7 @@ services:
       - RELAY_MEM_LIMIT_MB=${RELAY_MEM_LIMIT_MB:-100}
       - RELAY_MEM_CACHE_MB=${RELAY_MEM_CACHE_MB:-8}
       - RELAY_DISK_CACHE_MAX_MB=${RELAY_DISK_CACHE_MAX_MB:-256}
+      - RELAY_MAX_SEARCH_RESULTS=${RELAY_MAX_SEARCH_RESULTS:-300}
     volumes:
       - "${RELAY_DATA_VOLUME:-./relay-data}:/data"
     healthcheck:

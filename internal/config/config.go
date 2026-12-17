@@ -314,6 +314,7 @@ type Config struct {
 	MemLimitMB          int64
 	MemCacheMB          int64
 	DiskCacheMaxMB      int64
+	MaxSearchResults    int
 	AllowPrivateNets    bool
 	AllowedPrivateHosts []string
 
@@ -335,6 +336,7 @@ type Options struct {
 	MemLimitMB          *int64
 	MemCacheMB          *int64
 	DiskCacheMaxMB      *int64
+	MaxSearchResults    *int
 	AllowPrivateNets    *bool
 	AllowedPrivateHosts []string
 	DefaultIntervalMS   *int64
@@ -417,6 +419,10 @@ func Load(opts *Options) *Config {
 	if opts != nil && opts.DiskCacheMaxMB != nil {
 		diskCacheMaxMB = maxInt64(0, *opts.DiskCacheMaxMB)
 	}
+	maxSearchResults := int(maxInt64(0, envInt("RELAY_MAX_SEARCH_RESULTS", 300)))
+	if opts != nil && opts.MaxSearchResults != nil {
+		maxSearchResults = int(maxInt64(0, int64(*opts.MaxSearchResults)))
+	}
 
 	allowPriv := envBool("RELAY_ALLOW_PRIVATE_NETS", false)
 	if opts != nil && opts.AllowPrivateNets != nil {
@@ -452,6 +458,7 @@ func Load(opts *Options) *Config {
 		MemLimitMB:          memLimitMB,
 		MemCacheMB:          memCacheMB,
 		DiskCacheMaxMB:      diskCacheMaxMB,
+		MaxSearchResults:    maxSearchResults,
 		AllowPrivateNets:    allowPriv,
 		AllowedPrivateHosts: allowedHosts,
 		configFilePath:      filepath.Join(dataDir, "config.json"),

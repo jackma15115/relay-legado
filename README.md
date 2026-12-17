@@ -216,6 +216,7 @@ make build
 | `RELAY_MEM_LIMIT_MB` | `100` | Go 运行时软内存上限（MiB，0 为不限制；若已手动设置 `GOMEMLIMIT` 则优先用之） |
 | `RELAY_MEM_CACHE_MB` | `8` | L1 无指针压缩内存热点缓存上限（MiB；超过 128 KiB 的大响应直走磁盘不占 RAM；0 为纯磁盘缓存） |
 | `RELAY_DISK_CACHE_MAX_MB` | `256` | L2 磁盘 gzip 压缩缓存上限（MiB，存于 `<RELAY_DATA_DIR>/cache/`，重启自动恢复；0 为关闭磁盘缓存） |
+| `RELAY_MAX_SEARCH_RESULTS` | `300` | 单次 `/api/v1/search` 默认最大返回条数（超限时按书名/作者相关度优先保留再截断；0 为不限制；请求可传 `?limit=N` 覆盖） |
 | `RELAY_ALLOW_PRIVATE_NETS` | `false` | 是否允许出站请求私网/回环 IP（生产环境保持 `false`） |
 | `RELAY_ALLOWED_PRIVATE_HOSTS` | `""` | 允许访问的特定私网主机名/IP 白名单（逗号分隔） |
 
@@ -250,7 +251,7 @@ make build
 | `GET` | `/healthz` | 无 | 健康检查（免鉴权），返回 `{ ok, status, version }` |
 | `GET` | `/api/v1/sources` | 无 | 列出所有已启用书源及其搜索/发现能力 |
 | `GET` | `/api/v1/explore/kinds` | `source` | 获取指定书源的发现分类列表 |
-| `GET` | `/api/v1/search` | `source`（或 `all`）, `q`, `page` | 搜索书籍；`source=all` 并发聚合查询全部已启用书源 |
+| `GET` | `/api/v1/search` | `source`（或 `all`）, `q`, `page`, `limit` | 搜索书籍（默认按相关度返回最多 `RELAY_MAX_SEARCH_RESULTS=300` 条，`limit` 可临时覆盖）；`source=all` 并发聚合查询全部已启用书源 |
 | `GET` | `/api/v1/explore` | `source`, `url`, `page` | 按发现分类 URL 拉取书单 |
 | `GET` | `/api/v1/book` | `source`, `ref` 或 `url` | 获取书籍详情（自动补水服务端 `BookContext` 与变量） |
 | `GET` | `/api/v1/toc` | `source`, `ref` 或 `url` | 获取章节目录，返回可直接访问的 `contentApiUrl` |

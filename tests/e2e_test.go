@@ -1111,11 +1111,15 @@ func TestConcurrencySingleflightVMReuseAndAjaxAll(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		switch r.URL.Path {
 		case "/search":
-			items := make([]map[string]any, 0, 200)
-			for i := 0; i < 200; i++ {
+			items := make([]map[string]any, 0, 350)
+			for i := 0; i < 350; i++ {
+				title := fmt.Sprintf("高并发测试书 %d", i)
+				if i == 349 {
+					title = "bench"
+				}
 				items = append(items, map[string]any{
 					"id":     fmt.Sprintf("bk-%d", i),
-					"title":  fmt.Sprintf("高并发测试书 %d", i),
+					"title":  title,
 					"author": "测试作者",
 				})
 			}
@@ -1187,7 +1191,7 @@ if (u.indexOf("/ch/multi") >= 0) {
 	}
 	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
 
-	// 1. 验证 200 条带 let/const 的搜索结果在复用 VM 下全部解析成功，且支持 gzip 压缩传输
+	// 1. 验证默认搜索上限（300 条 + 精准命中优先不被截断）、?limit=25 切片、?limit=350 完整 350 条 VM 复用与 gzip 压缩
 	gzClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
 	gzReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/search?source="+sourceID+"&q=bench", nil)
 	gzReq.Header.Set("Accept-Encoding", "gzip")
@@ -1201,17 +1205,34 @@ if (u.indexOf("/ch/multi") >= 0) {
 		t.Fatalf("expected gzipped /api/v1/search response, status=%d ce=%q bytes=%d", gzResp.StatusCode, gzResp.Header.Get("Content-Encoding"), len(gzRaw))
 	}
 
-	sResp, sBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=bench", nil)
+	defResp, defBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=bench", nil)
+	if defResp.StatusCode != http.StatusOK {
+		t.Fatalf("default search failed: %d %v", defResp.StatusCode, defBody)
+	}
+	defItems := defBody["data"].([]any)
+	if len(defItems) != 300 {
+		t.Fatalf("expected default search limit 300, got %d", len(defItems))
+	}
+	if defItems[0].(map[string]any)["name"] != "bench" {
+		t.Fatalf("expected exact-match book ranked first before truncation, got %v", defItems[0].(map[string]any)["name"])
+	}
+
+	lim25Resp, lim25Body := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=bench&limit=25", nil)
+	if lim25Resp.StatusCode != http.StatusOK || len(lim25Body["data"].([]any)) != 25 {
+		t.Fatalf("expected limit=25 to return 25 items, got %d %d", lim25Resp.StatusCode, len(lim25Body["data"].([]any)))
+	}
+
+	sResp, sBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=bench&limit=350", nil)
 	if sResp.StatusCode != http.StatusOK {
-		t.Fatalf("search failed: %d %v", sResp.StatusCode, sBody)
+		t.Fatalf("search limit=350 failed: %d %v", sResp.StatusCode, sBody)
 	}
 	items := sBody["data"].([]any)
-	if len(items) != 200 {
-		t.Fatalf("expected 200 books, got %d", len(items))
+	if len(items) != 350 {
+		t.Fatalf("expected 350 books with limit=350, got %d", len(items))
 	}
 	firstURL := items[0].(map[string]any)["bookUrl"].(string)
-	lastURL := items[199].(map[string]any)["bookUrl"].(string)
-	if !strings.HasSuffix(firstURL, "/book/pfx_bk-0") || !strings.HasSuffix(lastURL, "/book/pfx_bk-199") {
+	lastURL := items[349].(map[string]any)["bookUrl"].(string)
+	if !strings.HasSuffix(firstURL, "/book/pfx_bk-0") || !strings.HasSuffix(lastURL, "/book/pfx_bk-349") {
 		t.Fatalf("unexpected bookUrls from pooled VM: first=%q last=%q", firstURL, lastURL)
 	}
 

@@ -530,18 +530,132 @@ func (s *Server) handleExploreKinds(w http.ResponseWriter, r *http.Request) {
 	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "data": kinds})
 }
 
-func (s *Server) searchOne(ctx context.Context, base string, managed store.ManagedSource, q string, page int) ([]BookItem, error) {
+func parseSearchLimitParam(raw string, defaultLimit int) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultLimit
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return defaultLimit
+	}
+	if n == 0 {
+		if defaultLimit > 0 {
+			return defaultLimit
+		}
+		return 0
+	}
+	if n > 1000 {
+		return 1000
+	}
+	return n
+}
+
+func rankAndLimitSearchBooks(books []legado.SearchBook, q string, limit int) ([]legado.SearchBook, int) {
+	total := len(books)
+	if limit <= 0 || total <= limit {
+		return books, total
+	}
+	kw := strings.ToLower(strings.TrimSpace(q))
+	if kw == "" {
+		return books[:limit], total
+	}
+	exact := make([]legado.SearchBook, 0, 16)
+	contains := make([]legado.SearchBook, 0, limit)
+	others := make([]legado.SearchBook, 0, limit)
+	for _, b := range books {
+		nameL := strings.ToLower(strings.TrimSpace(b.Name))
+		authorL := strings.ToLower(strings.TrimSpace(b.Author))
+		switch {
+		case nameL == kw || authorL == kw:
+			exact = append(exact, b)
+		case strings.Contains(nameL, kw) || strings.Contains(authorL, kw):
+			contains = append(contains, b)
+		default:
+			others = append(others, b)
+		}
+	}
+	out := make([]legado.SearchBook, 0, limit)
+	appendUpTo := func(src []legado.SearchBook) {
+		if len(out) >= limit || len(src) == 0 {
+			return
+		}
+		need := limit - len(out)
+		if len(src) < need {
+			need = len(src)
+		}
+		out = append(out, src[:need]...)
+	}
+	appendUpTo(exact)
+	appendUpTo(contains)
+	appendUpTo(others)
+	return out, total
+}
+
+func rankAndLimitBookItems(items []BookItem, q string, limit int) []BookItem {
+	if limit <= 0 || len(items) <= limit {
+		return items
+	}
+	kw := strings.ToLower(strings.TrimSpace(q))
+	if kw == "" {
+		return items[:limit]
+	}
+	exact := make([]BookItem, 0, 16)
+	contains := make([]BookItem, 0, limit)
+	others := make([]BookItem, 0, limit)
+	for _, b := range items {
+		nameL := strings.ToLower(strings.TrimSpace(b.Name))
+		authorL := strings.ToLower(strings.TrimSpace(b.Author))
+		switch {
+		case nameL == kw || authorL == kw:
+			exact = append(exact, b)
+		case strings.Contains(nameL, kw) || strings.Contains(authorL, kw):
+			contains = append(contains, b)
+		default:
+			others = append(others, b)
+		}
+	}
+	out := make([]BookItem, 0, limit)
+	appendUpTo := func(src []BookItem) {
+		if len(out) >= limit || len(src) == 0 {
+			return
+		}
+		need := limit - len(out)
+		if len(src) < need {
+			need = len(src)
+		}
+		out = append(out, src[:need]...)
+	}
+	appendUpTo(exact)
+	appendUpTo(contains)
+	appendUpTo(others)
+	return out
+}
+
+func (s *Server) searchOne(ctx context.Context, base string, managed store.ManagedSource, q string, page, limit int) ([]BookItem, int, error) {
+	cacheCap := s.Cfg.MaxSearchResults
+	if limit > 0 && cacheCap > 0 && limit > cacheCap {
+		cacheCap = limit
+	}
 	cacheKey := fmt.Sprintf("%s:search:%d:%s", managed.ID, page, q)
+	if limit > 0 && s.Cfg.MaxSearchResults > 0 && limit > s.Cfg.MaxSearchResults {
+		cacheKey = fmt.Sprintf("%s:search:%d:%d:%s", managed.ID, page, limit, q)
+	}
 	var cached []legado.SearchBook
 	if s.Store.ResponseCache.GetInto(cacheKey, &cached) {
 		s.Stats.RecordHit()
-		return s.mapBookItems(base, managed, cached), nil
+		trimmed, total := rankAndLimitSearchBooks(cached, q, limit)
+		return s.mapBookItems(base, managed, trimmed), total, nil
+	}
+	type searchRawResult struct {
+		books []legado.SearchBook
+		total int
 	}
 	val, err := s.flights.Do(ctx, cacheKey, func(fctx context.Context) (any, error) {
 		var hit []legado.SearchBook
 		if s.Store.ResponseCache.GetInto(cacheKey, &hit) {
 			s.Stats.RecordHit()
-			return hit, nil
+			return searchRawResult{books: hit, total: len(hit)}, nil
 		}
 		s.Stats.RecordMiss()
 		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
@@ -550,16 +664,19 @@ func (s *Server) searchOne(ctx context.Context, base string, managed store.Manag
 		if err != nil {
 			return nil, err
 		}
+		ranked, total := rankAndLimitSearchBooks(res.Data, q, cacheCap)
 		ttl := s.Cfg.Snapshot().CacheTTL.Search
-		if fctx.Err() == nil && len(res.Data) > 0 && !res.HasFetchError {
-			s.Store.ResponseCache.Set(cacheKey, res.Data, ttl)
+		if fctx.Err() == nil && len(ranked) > 0 && !res.HasFetchError {
+			s.Store.ResponseCache.Set(cacheKey, ranked, ttl)
 		}
-		return res.Data, nil
+		return searchRawResult{books: ranked, total: total}, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return s.mapBookItems(base, managed, val.([]legado.SearchBook)), nil
+	got := val.(searchRawResult)
+	trimmed, _ := rankAndLimitSearchBooks(got.books, q, limit)
+	return s.mapBookItems(base, managed, trimmed), got.total, nil
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -572,6 +689,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := parsePageParam(r.URL.Query().Get("page"))
+	limit := parseSearchLimitParam(r.URL.Query().Get("limit"), s.Cfg.MaxSearchResults)
 	sourceParam := strings.TrimSpace(r.URL.Query().Get("source"))
 	base := s.resolveBaseURL(r)
 
@@ -584,10 +702,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(targets) == 0 {
-			writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": "all", "q": q, "page": page, "data": []BookItem{}})
+			writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": "all", "q": q, "page": page, "total": 0, "truncated": false, "data": []BookItem{}})
 			return
 		}
 		results := make([][]BookItem, len(targets))
+		totals := make([]int, len(targets))
 		sem := make(chan struct{}, 4)
 		var wg sync.WaitGroup
 		for i, m := range targets {
@@ -596,17 +715,29 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				if items, err := s.searchOne(r.Context(), base, ms, q, page); err == nil {
+				if items, total, err := s.searchOne(r.Context(), base, ms, q, page, limit); err == nil {
 					results[idx] = items
+					totals[idx] = total
 				}
 			}(i, m)
 		}
 		wg.Wait()
 		merged := make([]BookItem, 0)
-		for _, chunk := range results {
+		totalFound := 0
+		for i, chunk := range results {
 			merged = append(merged, chunk...)
+			totalFound += totals[i]
 		}
-		writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": "all", "q": q, "page": page, "data": merged})
+		merged = rankAndLimitBookItems(merged, q, limit)
+		writeAPIJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"source":    "all",
+			"q":         q,
+			"page":      page,
+			"total":     totalFound,
+			"truncated": totalFound > len(merged),
+			"data":      merged,
+		})
 		return
 	}
 
@@ -615,12 +746,20 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
 		return
 	}
-	items, err := s.searchOne(r.Context(), base, managed, q, page)
+	items, totalFound, err := s.searchOne(r.Context(), base, managed, q, page, limit)
 	if err != nil {
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "q": q, "page": page, "data": items})
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"source":    managed.ID,
+		"q":         q,
+		"page":      page,
+		"total":     totalFound,
+		"truncated": totalFound > len(items),
+		"data":      items,
+	})
 }
 
 func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
