@@ -695,7 +695,12 @@ function renderOverview() {
   document.getElementById('st-requests').textContent = st.requests ?? 0;
   document.getElementById('st-uptime').textContent = '已运行 ' + formatUptime(st.uptimeSec || 0);
   document.getElementById('st-hitrate').textContent = (st.hitRate ?? 0) + '%';
-  document.getElementById('st-cache-size').textContent = '响应缓存 ' + ((ov.cacheSizes && ov.cacheSizes.response) || 0) + ' 条';
+  const cs = ov.cacheSizes || {};
+  const diskMB = ((cs.diskBytes || 0) / (1024 * 1024)).toFixed(1);
+  const memMB = ((cs.memBytes || 0) / (1024 * 1024)).toFixed(1);
+  const heapStr = cs.heapAllocMB != null ? (' · 堆 ' + cs.heapAllocMB + 'MB') : '';
+  document.getElementById('st-cache-size').textContent =
+    '缓存 ' + (cs.response || 0) + ' 条 · 盘 ' + diskMB + 'MB / 内存 ' + memMB + 'MB' + heapStr;
   document.getElementById('st-exec').textContent = st.execCalls ?? 0;
   document.getElementById('st-exec-err').textContent = '失败 ' + (st.execErrors ?? 0) + ' 次';
 
@@ -804,7 +809,7 @@ function renderSettings() {
     : '状态：未设置';
   document.getElementById('set-cors').value = s.corsOrigins || '';
   document.getElementById('set-device-id').value = s.deviceId || '';
-  document.getElementById('set-interval').value = s.defaultIntervalMs ?? 500;
+  document.getElementById('set-interval').value = s.defaultIntervalMs ?? 100;
   const ttl = s.cacheTtl || {};
   document.getElementById('ttl-kinds').value = ttl.exploreKinds ?? 3600;
   document.getElementById('ttl-search').value = ttl.search ?? 600;
@@ -1221,7 +1226,7 @@ async function saveSettings() {
     requireClientAuth: document.getElementById('set-req-auth').checked,
     corsOrigins: document.getElementById('set-cors').value,
     deviceId: document.getElementById('set-device-id').value,
-    defaultIntervalMs: parseInt(document.getElementById('set-interval').value || '500', 10),
+    defaultIntervalMs: parseInt(document.getElementById('set-interval').value || '100', 10),
     cacheTtl: {
       exploreKinds: parseInt(document.getElementById('ttl-kinds').value || '0', 10),
       search: parseInt(document.getElementById('ttl-search').value || '0', 10),

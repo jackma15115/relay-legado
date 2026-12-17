@@ -23,6 +23,9 @@ services:
       - RELAY_CORS_ORIGINS
       - RELAY_CLIENT_AUTH_REQUIRED
       - RELAY_CLIENT_API_KEY
+      - RELAY_MEM_LIMIT_MB=${RELAY_MEM_LIMIT_MB:-100}
+      - RELAY_MEM_CACHE_MB=${RELAY_MEM_CACHE_MB:-8}
+      - RELAY_DISK_CACHE_MAX_MB=${RELAY_DISK_CACHE_MAX_MB:-256}
     volumes:
       - "${RELAY_DATA_VOLUME:-./relay-data}:/data"
     healthcheck:

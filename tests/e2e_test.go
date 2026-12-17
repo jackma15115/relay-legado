@@ -1321,3 +1321,130 @@ if (u.indexOf("/ch/multi") >= 0) {
 		t.Fatalf("ajaxAll did not run concurrently: 4x110ms took %v", multiDur)
 	}
 }
+
+func TestDiskCacheSurvivesRestartAndClear(t *testing.T) {
+	var searchCalls atomic.Int32
+	var tocCalls atomic.Int32
+	var contentCalls atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			searchCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"id": "disk1", "title": "磁盘缓存测试书", "author": "作者"}},
+			})
+		case "/book":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"title": "磁盘缓存测试书", "intro": "简介", "toc": "/toc",
+			})
+		case "/toc":
+			tocCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"chapters": []map[string]any{{"cid": "c1", "title": "第一章 磁盘命中"}},
+			})
+		case "/content":
+			contentCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": "磁盘持久化正文内容"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	ts1, _ := newTestRelayServer(t, dataDir, 0)
+	cookie1 := adminLoginCookie(t, ts1.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "磁盘缓存样本源",
+		"searchUrl":      upstream.URL + "/search?q={{key}}",
+		"ruleSearch": map[string]any{
+			"bookList": "$.items",
+			"name":     "$.title",
+			"author":   "$.author",
+			"bookUrl":  `@js: source.getKey() + "/book"`,
+		},
+		"ruleBookInfo": map[string]any{
+			"name":   "$.title",
+			"intro":  "$.intro",
+			"tocUrl": "$.toc",
+		},
+		"ruleToc": map[string]any{
+			"chapterList": "$.chapters",
+			"chapterName": "$.title",
+			"chapterUrl":  `@js: source.getKey() + "/content?cid=" + result.cid`,
+		},
+		"ruleContent": map[string]any{
+			"content": "$.content",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts1.URL, cookie1, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d", impResp.StatusCode)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 首次请求写入磁盘缓存
+	_, sBody := getJSON(t, ts1.URL+"/api/v1/search?source="+sourceID+"&q=disk", nil)
+	bookAPI := sBody["data"].([]any)[0].(map[string]any)["bookApiUrl"].(string)
+	_, bBody := getJSON(t, bookAPI, nil)
+	tocAPI := bBody["data"].(map[string]any)["tocApiUrl"].(string)
+	_, tBody := getJSON(t, tocAPI, nil)
+	contentAPI := tBody["data"].([]any)[0].(map[string]any)["contentApiUrl"].(string)
+	cResp1, cBody1 := getJSON(t, contentAPI, nil)
+	if cResp1.StatusCode != http.StatusOK || cBody1["data"].(map[string]any)["content"] != "磁盘持久化正文内容" {
+		t.Fatalf("first content failed: %d %v", cResp1.StatusCode, cBody1)
+	}
+	if searchCalls.Load() != 1 || tocCalls.Load() != 1 || contentCalls.Load() != 1 {
+		t.Fatalf("unexpected initial upstream calls: s=%d t=%d c=%d", searchCalls.Load(), tocCalls.Load(), contentCalls.Load())
+	}
+
+	// 2. 重启 Relay 实例（全新进程内存），相同请求必须直接命中磁盘缓存，零次新增回源！
+	ts1.Close()
+	ts2, _ := newTestRelayServer(t, dataDir, 0)
+	cookie2 := adminLoginCookie(t, ts2.URL, "test-admin-secret-token")
+
+	reSearchURL := ts2.URL + "/api/v1/search?source=" + sourceID + "&q=disk"
+	reTocURL := strings.Replace(tocAPI, ts1.URL, ts2.URL, 1)
+	reContentURL := strings.Replace(contentAPI, ts1.URL, ts2.URL, 1)
+
+	if r, _ := getJSON(t, reSearchURL, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("restart search failed: %d", r.StatusCode)
+	}
+	if r, _ := getJSON(t, reTocURL, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("restart toc failed: %d", r.StatusCode)
+	}
+	r2, b2 := getJSON(t, reContentURL, nil)
+	if r2.StatusCode != http.StatusOK || b2["data"].(map[string]any)["content"] != "磁盘持久化正文内容" {
+		t.Fatalf("restart content failed: %d %v", r2.StatusCode, b2)
+	}
+	if searchCalls.Load() != 1 || tocCalls.Load() != 1 || contentCalls.Load() != 1 {
+		t.Fatalf("disk cache did not survive restart: s=%d t=%d c=%d", searchCalls.Load(), tocCalls.Load(), contentCalls.Load())
+	}
+
+	// 3. 验证管理面板概览接口返回 diskBytes / memBytes / memLimitMB 指标
+	ovResp, ovBody := adminJSON(t, ts2.URL, cookie2, http.MethodGet, "/admin/api/overview", nil)
+	if ovResp.StatusCode != http.StatusOK {
+		t.Fatalf("overview failed: %d", ovResp.StatusCode)
+	}
+	cs := ovBody["cacheSizes"].(map[string]any)
+	if cs["diskBytes"].(float64) <= 0 || cs["memLimitMB"].(float64) != 100 {
+		t.Fatalf("unexpected overview cacheSizes: %+v", cs)
+	}
+
+	// 4. 清空缓存应同步清空磁盘文件，后续请求重新回源
+	clrResp, _ := adminJSON(t, ts2.URL, cookie2, http.MethodPost, "/admin/api/cache/clear", map[string]any{})
+	if clrResp.StatusCode != http.StatusOK {
+		t.Fatalf("clear cache failed: %d", clrResp.StatusCode)
+	}
+	if r3, _ := getJSON(t, reContentURL, nil); r3.StatusCode != http.StatusOK {
+		t.Fatalf("post-clear content failed: %d", r3.StatusCode)
+	}
+	if contentCalls.Load() != 2 {
+		t.Fatalf("expected upstream re-fetch after cache clear, got contentCalls=%d", contentCalls.Load())
+	}
+}

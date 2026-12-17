@@ -29,7 +29,7 @@ var (
 
 	progCacheMu  sync.RWMutex
 	progCache    = make(map[[32]byte]*goja.Program)
-	maxProgCache = 512
+	maxProgCache = 128
 )
 
 func compileCachedProgram(mode, name, code string) (*goja.Program, error) {
@@ -472,7 +472,7 @@ func (s *JSSession) releaseVM(pvm *pooledVM) {
 	pvm.currentContent = nil
 	pvm.inHeaderEval = false
 	s.vmMu.Lock()
-	if len(s.idleVMs) < 8 {
+	if len(s.idleVMs) < 4 {
 		s.idleVMs = append(s.idleVMs, pvm)
 	}
 	s.vmMu.Unlock()

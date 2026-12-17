@@ -213,6 +213,9 @@ make build
 | `RELAY_EXEC_TIMEOUT_MS` | `45000` | 单次书源任务最大执行超时（ms，含 Goja JS 强制中断） |
 | `RELAY_HTTP_TIMEOUT_MS` | `25000` | 单次上游 HTTP 请求超时（ms） |
 | `RELAY_MAX_UPSTREAM_BYTES` | `16777216` | 单次上游响应体最大允许字节数（默认 16 MiB） |
+| `RELAY_MEM_LIMIT_MB` | `100` | Go 运行时软内存上限（MiB，0 为不限制；若已手动设置 `GOMEMLIMIT` 则优先用之） |
+| `RELAY_MEM_CACHE_MB` | `8` | L1 无指针压缩内存热点缓存上限（MiB；超过 128 KiB 的大响应直走磁盘不占 RAM；0 为纯磁盘缓存） |
+| `RELAY_DISK_CACHE_MAX_MB` | `256` | L2 磁盘 gzip 压缩缓存上限（MiB，存于 `<RELAY_DATA_DIR>/cache/`，重启自动恢复；0 为关闭磁盘缓存） |
 | `RELAY_ALLOW_PRIVATE_NETS` | `false` | 是否允许出站请求私网/回环 IP（生产环境保持 `false`） |
 | `RELAY_ALLOWED_PRIVATE_HOSTS` | `""` | 允许访问的特定私网主机名/IP 白名单（逗号分隔） |
 
@@ -267,6 +270,9 @@ make build
 relay-data/
 ├── config.json              # 运行时热改配置（设备 ID、CORS、限流、TTL、客户端 Key）
 ├── sources.json             # 托管书源列表及单源元数据
+├── cache/                   # L2 磁盘 gzip 压缩缓存（按 RELAY_DISK_CACHE_MAX_MB 自动 LRU 淘汰）
+│   ├── kinds/               # 发现分类缓存
+│   └── response/            # 搜索、发现、详情、目录、章节正文缓存
 └── source-state/
     └── <sourceId>.json      # 按书源隔离的持久化 CookieJar 与 KV 状态
 ```

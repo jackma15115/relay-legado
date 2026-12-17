@@ -311,6 +311,9 @@ type Config struct {
 	ExecTimeout         time.Duration
 	HTTPTimeout         time.Duration
 	MaxUpstreamBytes    int64
+	MemLimitMB          int64
+	MemCacheMB          int64
+	DiskCacheMaxMB      int64
 	AllowPrivateNets    bool
 	AllowedPrivateHosts []string
 
@@ -329,6 +332,9 @@ type Options struct {
 	ExecTimeout         time.Duration
 	HTTPTimeout         time.Duration
 	MaxUpstreamBytes    int64
+	MemLimitMB          *int64
+	MemCacheMB          *int64
+	DiskCacheMaxMB      *int64
 	AllowPrivateNets    *bool
 	AllowedPrivateHosts []string
 	DefaultIntervalMS   *int64
@@ -399,6 +405,19 @@ func Load(opts *Options) *Config {
 		maxBytes = opts.MaxUpstreamBytes
 	}
 
+	memLimitMB := maxInt64(0, envInt("RELAY_MEM_LIMIT_MB", 100))
+	if opts != nil && opts.MemLimitMB != nil {
+		memLimitMB = maxInt64(0, *opts.MemLimitMB)
+	}
+	memCacheMB := maxInt64(0, envInt("RELAY_MEM_CACHE_MB", 8))
+	if opts != nil && opts.MemCacheMB != nil {
+		memCacheMB = maxInt64(0, *opts.MemCacheMB)
+	}
+	diskCacheMaxMB := maxInt64(0, envInt("RELAY_DISK_CACHE_MAX_MB", 256))
+	if opts != nil && opts.DiskCacheMaxMB != nil {
+		diskCacheMaxMB = maxInt64(0, *opts.DiskCacheMaxMB)
+	}
+
 	allowPriv := envBool("RELAY_ALLOW_PRIVATE_NETS", false)
 	if opts != nil && opts.AllowPrivateNets != nil {
 		allowPriv = *opts.AllowPrivateNets
@@ -430,6 +449,9 @@ func Load(opts *Options) *Config {
 		ExecTimeout:         execTimeout,
 		HTTPTimeout:         httpTimeout,
 		MaxUpstreamBytes:    maxBytes,
+		MemLimitMB:          memLimitMB,
+		MemCacheMB:          memCacheMB,
+		DiskCacheMaxMB:      diskCacheMaxMB,
 		AllowPrivateNets:    allowPriv,
 		AllowedPrivateHosts: allowedHosts,
 		configFilePath:      filepath.Join(dataDir, "config.json"),

@@ -164,7 +164,7 @@ var (
 	exprCacheMu  sync.RWMutex
 	jpExprCache  = make(map[string]jp.Expr)
 	reExprCache  = make(map[string]*regexp.Regexp)
-	maxExprCache = 512
+	maxExprCache = 256
 )
 
 func getCachedJSONPath(expr string) (jp.Expr, error) {

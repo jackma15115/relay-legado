@@ -91,100 +91,6 @@ func MakeManagedSourceID(bookSourceURL string) string {
 
 var nonSafeIDRe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
 
-/* ------------------------------- LRU 缓存 ------------------------------- */
-
-type lruItem struct {
-	key       string
-	value     any
-	expiresAt time.Time
-}
-
-type LruCache struct {
-	mu      sync.Mutex
-	max     int
-	ll      *list.List
-	entries map[string]*list.Element
-}
-
-func NewLruCache(maxEntries int) *LruCache {
-	if maxEntries <= 0 {
-		maxEntries = 1000
-	}
-	return &LruCache{
-		max:     maxEntries,
-		ll:      list.New(),
-		entries: make(map[string]*list.Element, maxEntries),
-	}
-}
-
-func (c *LruCache) Get(key string) (any, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	el, ok := c.entries[key]
-	if !ok {
-		return nil, false
-	}
-	item := el.Value.(*lruItem)
-	if !item.expiresAt.IsZero() && time.Now().After(item.expiresAt) {
-		c.ll.Remove(el)
-		delete(c.entries, key)
-		return nil, false
-	}
-	c.ll.MoveToFront(el)
-	return item.value, true
-}
-
-func (c *LruCache) Set(key string, val any, ttlSec int) {
-	if ttlSec <= 0 {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	exp := time.Now().Add(time.Duration(ttlSec) * time.Second)
-	if el, ok := c.entries[key]; ok {
-		item := el.Value.(*lruItem)
-		item.value = val
-		item.expiresAt = exp
-		c.ll.MoveToFront(el)
-		return
-	}
-	el := c.ll.PushFront(&lruItem{key: key, value: val, expiresAt: exp})
-	c.entries[key] = el
-	for c.ll.Len() > c.max {
-		back := c.ll.Back()
-		if back == nil {
-			break
-		}
-		item := back.Value.(*lruItem)
-		c.ll.Remove(back)
-		delete(c.entries, item.key)
-	}
-}
-
-func (c *LruCache) DeletePrefix(prefix string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, el := range c.entries {
-		if strings.HasPrefix(k, prefix) {
-			c.ll.Remove(el)
-			delete(c.entries, k)
-		}
-	}
-}
-
-func (c *LruCache) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.ll.Init()
-	c.entries = make(map[string]*list.Element)
-}
-
-func (c *LruCache) Len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
-}
-
 /* ----------------------------- 上下文补水表 ----------------------------- */
 
 type StoredBookRef struct {
@@ -239,6 +145,9 @@ func (cs *ContextStore) PutBook(sourceID string, b legado.BookContext) string {
 		ref = makeContextRef("b:" + key)
 	}
 	merged := legado.CloneBookContext(b)
+	if (merged.TocURL != "" && merged.TocURL != merged.BookURL) || len(merged.InfoHTML) > 256<<10 {
+		merged.InfoHTML = ""
+	}
 	if el, ok := cs.booksByRef[ref]; ok {
 		prev := el.Value.(*StoredBookRef).Book
 		if merged.Name == "" {
@@ -256,8 +165,11 @@ func (cs *ContextStore) PutBook(sourceID string, b legado.BookContext) string {
 		if merged.Intro == "" {
 			merged.Intro = prev.Intro
 		}
-		if merged.InfoHTML == "" {
+		if merged.InfoHTML == "" && (merged.TocURL == "" || merged.TocURL == merged.BookURL) {
 			merged.InfoHTML = prev.InfoHTML
+		}
+		if (merged.TocURL != "" && merged.TocURL != merged.BookURL) || len(merged.InfoHTML) > 256<<10 {
+			merged.InfoHTML = ""
 		}
 		vars := legado.CloneStringMap(prev.Variable)
 		for k, v := range merged.Variable {
@@ -506,26 +418,60 @@ func (s *Stats) Snapshot() map[string]any {
 
 /* ------------------------------- 持久化存储 ------------------------------- */
 
+type CacheOptions struct {
+	MemCacheMB     int64
+	DiskCacheMaxMB int64
+}
+
 type Store struct {
 	sourcesFilePath   string
 	stateDir          string
 	mu                sync.RWMutex
 	sources           map[string]*ManagedSource
 	states            map[string]*SourceStateSnapshot
-	ExploreKindsCache *LruCache
-	ResponseCache     *LruCache
+	ExploreKindsCache *HybridCache
+	ResponseCache     *HybridCache
 	Contexts          *ContextStore
 }
 
 func New(dataDir string) *Store {
+	return NewWithOptions(dataDir, CacheOptions{
+		MemCacheMB:     8,
+		DiskCacheMaxMB: 256,
+	})
+}
+
+func NewWithOptions(dataDir string, opts CacheOptions) *Store {
+	totalMem := opts.MemCacheMB << 20
+	if totalMem < 0 {
+		totalMem = 0
+	}
+	totalDisk := opts.DiskCacheMaxMB << 20
+	if totalDisk < 0 {
+		totalDisk = 0
+	}
+
+	kindsMem := totalMem / 8
+	if kindsMem > 1<<20 {
+		kindsMem = 1 << 20
+	}
+	respMem := totalMem - kindsMem
+
+	kindsDisk := totalDisk / 16
+	if kindsDisk > 8<<20 {
+		kindsDisk = 8 << 20
+	}
+	respDisk := totalDisk - kindsDisk
+
+	cacheRoot := filepath.Join(dataDir, "cache")
 	s := &Store{
 		sourcesFilePath:   filepath.Join(dataDir, "sources.json"),
 		stateDir:          filepath.Join(dataDir, "source-state"),
 		sources:           make(map[string]*ManagedSource),
 		states:            make(map[string]*SourceStateSnapshot),
-		ExploreKindsCache: NewLruCache(1000),
-		ResponseCache:     NewLruCache(4000),
-		Contexts:          NewContextStore(5000, 20000),
+		ExploreKindsCache: NewHybridCache(filepath.Join(cacheRoot, "kinds"), kindsMem, kindsDisk, 1000),
+		ResponseCache:     NewHybridCache(filepath.Join(cacheRoot, "response"), respMem, respDisk, defaultMaxDiskEntries),
+		Contexts:          NewContextStore(1000, 6000),
 	}
 	s.loadSources()
 	return s

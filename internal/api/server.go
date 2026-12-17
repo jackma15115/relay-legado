@@ -148,7 +148,10 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Config) *Server {
-	st := store.New(cfg.DataDir)
+	st := store.NewWithOptions(cfg.DataDir, store.CacheOptions{
+		MemCacheMB:     cfg.MemCacheMB,
+		DiskCacheMaxMB: cfg.DiskCacheMaxMB,
+	})
 	stats := store.NewStats()
 	r := runner.New(cfg, st, stats)
 	adm := admin.New(cfg, st, stats, r)
@@ -479,14 +482,16 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getExploreKindsCached(ctx context.Context, managed store.ManagedSource) ([]legado.ExploreKind, error) {
 	cacheKey := managed.ID + ":kinds"
-	if v, ok := s.Store.ExploreKindsCache.Get(cacheKey); ok {
+	var cached []legado.ExploreKind
+	if s.Store.ExploreKindsCache.GetInto(cacheKey, &cached) {
 		s.Stats.RecordHit()
-		return v.([]legado.ExploreKind), nil
+		return cached, nil
 	}
 	val, err := s.flights.Do(ctx, cacheKey, func(fctx context.Context) (any, error) {
-		if v, ok := s.Store.ExploreKindsCache.Get(cacheKey); ok {
+		var hit []legado.ExploreKind
+		if s.Store.ExploreKindsCache.GetInto(cacheKey, &hit) {
 			s.Stats.RecordHit()
-			return v.([]legado.ExploreKind), nil
+			return hit, nil
 		}
 		s.Stats.RecordMiss()
 		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.ExploreKind], error) {
@@ -527,14 +532,16 @@ func (s *Server) handleExploreKinds(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) searchOne(ctx context.Context, base string, managed store.ManagedSource, q string, page int) ([]BookItem, error) {
 	cacheKey := fmt.Sprintf("%s:search:%d:%s", managed.ID, page, q)
-	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+	var cached []legado.SearchBook
+	if s.Store.ResponseCache.GetInto(cacheKey, &cached) {
 		s.Stats.RecordHit()
-		return s.mapBookItems(base, managed, v.([]legado.SearchBook)), nil
+		return s.mapBookItems(base, managed, cached), nil
 	}
 	val, err := s.flights.Do(ctx, cacheKey, func(fctx context.Context) (any, error) {
-		if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+		var hit []legado.SearchBook
+		if s.Store.ResponseCache.GetInto(cacheKey, &hit) {
 			s.Stats.RecordHit()
-			return v.([]legado.SearchBook), nil
+			return hit, nil
 		}
 		s.Stats.RecordMiss()
 		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
@@ -631,17 +638,19 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 	base := s.resolveBaseURL(r)
 
 	cacheKey := fmt.Sprintf("%s:explore:%d:%s", managed.ID, page, exploreURL)
-	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+	var cached []legado.SearchBook
+	if s.Store.ResponseCache.GetInto(cacheKey, &cached) {
 		s.Stats.RecordHit()
-		items := s.mapBookItems(base, managed, v.([]legado.SearchBook))
+		items := s.mapBookItems(base, managed, cached)
 		writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "source": managed.ID, "url": exploreURL, "page": page, "data": items})
 		return
 	}
 
 	val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
-		if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+		var hit []legado.SearchBook
+		if s.Store.ResponseCache.GetInto(cacheKey, &hit) {
 			s.Stats.RecordHit()
-			return v.([]legado.SearchBook), nil
+			return hit, nil
 		}
 		s.Stats.RecordMiss()
 		res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SearchBook], error) {
@@ -694,14 +703,14 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 	base := s.resolveBaseURL(r)
 	cacheKey := managed.ID + ":book:" + book.BookURL
 	var updated legado.BookContext
-	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+	if s.Store.ResponseCache.GetInto(cacheKey, &updated) {
 		s.Stats.RecordHit()
-		updated = v.(legado.BookContext)
 	} else {
 		val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
-			if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+			var hit legado.BookContext
+			if s.Store.ResponseCache.GetInto(cacheKey, &hit) {
 				s.Stats.RecordHit()
-				return v.(legado.BookContext), nil
+				return hit, nil
 			}
 			s.Stats.RecordMiss()
 			res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[legado.BookContext], error) {
@@ -714,6 +723,9 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 			isPoisonedDataToc := strings.HasPrefix(got.TocURL, "data:") && strings.Contains(got.TocURL, ";base64,e30=")
 			if isPoisonedDataToc {
 				return nil, errors.New("上游书籍详情返回空数据，请稍后重试")
+			}
+			if (got.TocURL != "" && got.TocURL != got.BookURL) || len(got.InfoHTML) > 256<<10 {
+				got.InfoHTML = ""
 			}
 			if fctx.Err() == nil && !res.HasFetchError && got.TocURL != "" {
 				s.Store.ResponseCache.Set(cacheKey, got, s.Cfg.Snapshot().CacheTTL.Book)
@@ -788,14 +800,14 @@ func (s *Server) handleToc(w http.ResponseWriter, r *http.Request) {
 	}
 	cacheKey := managed.ID + ":toc:" + tocTarget
 	var chapters []legado.SourceChapter
-	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+	if s.Store.ResponseCache.GetInto(cacheKey, &chapters) {
 		s.Stats.RecordHit()
-		chapters = v.([]legado.SourceChapter)
 	} else {
 		val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
-			if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+			var hit []legado.SourceChapter
+			if s.Store.ResponseCache.GetInto(cacheKey, &hit) {
 				s.Stats.RecordHit()
-				return v.([]legado.SourceChapter), nil
+				return hit, nil
 			}
 			s.Stats.RecordMiss()
 			res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]legado.SourceChapter], error) {
@@ -876,14 +888,14 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := managed.ID + ":content:" + chapter.URL
 	var text string
-	if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+	if s.Store.ResponseCache.GetInto(cacheKey, &text) {
 		s.Stats.RecordHit()
-		text = v.(string)
 	} else {
 		val, err := s.flights.Do(r.Context(), cacheKey, func(fctx context.Context) (any, error) {
-			if v, ok := s.Store.ResponseCache.Get(cacheKey); ok {
+			var hit string
+			if s.Store.ResponseCache.GetInto(cacheKey, &hit) {
 				s.Stats.RecordHit()
-				return v.(string), nil
+				return hit, nil
 			}
 			s.Stats.RecordMiss()
 			res, err := runner.RunTask(fctx, s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[string], error) {

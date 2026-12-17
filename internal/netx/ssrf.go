@@ -349,9 +349,9 @@ func getPooledClient(policy SSRFPolicy) *http.Client {
 	tr := &http.Transport{
 		DisableCompression:    true,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   16,
-		MaxConnsPerHost:       32,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   8,
+		MaxConnsPerHost:       16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   8 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

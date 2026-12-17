@@ -5,7 +5,10 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
+	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +18,9 @@ import (
 
 func main() {
 	cfg := config.Load(nil)
+	if cfg.MemLimitMB > 0 && strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
+		debug.SetMemoryLimit(cfg.MemLimitMB << 20)
+	}
 	srv := api.NewServer(cfg)
 
 	httpSrv := &http.Server{
@@ -30,8 +36,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("[booksource-relay %s] listening on %s (data=%s, adminProtected=%v)",
-			api.Version, cfg.Addr, cfg.DataDir, cfg.AdminToken != "")
+		log.Printf("[booksource-relay %s] listening on %s (data=%s, adminProtected=%v, memLimit=%dMiB, memCache=%dMiB, diskCache=%dMiB)",
+			api.Version, cfg.Addr, cfg.DataDir, cfg.AdminToken != "", cfg.MemLimitMB, cfg.MemCacheMB, cfg.DiskCacheMaxMB)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[booksource-relay] listen error: %v", err)
 		}

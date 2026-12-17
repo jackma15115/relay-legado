@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -349,6 +350,11 @@ func (h *Handler) apiOverview(w http.ResponseWriter, r *http.Request) {
 			enabled++
 		}
 	}
+	respCache := h.store.ResponseCache.Stats()
+	kindsCache := h.store.ExploreKindsCache.Stats()
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+	heapAllocMB := float64(int(float64(memStats.HeapAlloc)/(1024*1024)*10+0.5)) / 10
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"stats":               h.stats.Snapshot(),
@@ -360,9 +366,15 @@ func (h *Handler) apiOverview(w http.ResponseWriter, r *http.Request) {
 		"allowPrivateNets":    h.cfg.AllowPrivateNets,
 		"allowedPrivateHosts": h.cfg.AllowedPrivateHosts,
 		"events":              h.stats.Events(),
-		"cacheSizes": map[string]int{
-			"response":     h.store.ResponseCache.Len(),
-			"exploreKinds": h.store.ExploreKindsCache.Len(),
+		"cacheSizes": map[string]any{
+			"response":     respCache.Entries,
+			"exploreKinds": kindsCache.Entries,
+			"diskBytes":    respCache.DiskBytes + kindsCache.DiskBytes,
+			"diskMaxBytes": respCache.DiskMaxBytes + kindsCache.DiskMaxBytes,
+			"memBytes":     respCache.MemBytes + kindsCache.MemBytes,
+			"memMaxBytes":  respCache.MemMaxBytes + kindsCache.MemMaxBytes,
+			"heapAllocMB":  heapAllocMB,
+			"memLimitMB":   h.cfg.MemLimitMB,
 		},
 	})
 }
