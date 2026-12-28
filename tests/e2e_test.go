@@ -2034,3 +2034,153 @@ func TestCloneSourceSharedAuthLiveSyncAndSafeDelete(t *testing.T) {
 		t.Fatalf("surviving clone lost its own comic variable: %+v", b4)
 	}
 }
+
+func TestAudioStreamingRangeProxyAndSignedURL(t *testing.T) {
+	// 构造 64 KiB 伪音频负载用于精确验证 Range 206 切片与 HEAD 长度透传
+	audioPayload := make([]byte, 64*1024)
+	for i := range audioPayload {
+		audioPayload[i] = byte((i*31 + 7) & 0xff)
+	}
+
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"list":[{"name":"星海有声书","author":"播音员甲","bookUrl":"/book/1"}]}`))
+		case "/book/1":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"name":"星海有声书","tocUrl":"/toc/1"}`))
+		case "/toc/1":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"list":[{"title":"第1集 启航","url":"/ep/1"}]}`))
+		case "/ep/1":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			audioRef := upstreamURL + `/media/ep1.mp3,{"headers":{"Referer":"https://audio-ref.example"}}`
+			raw, _ := json.Marshal(map[string]any{"url": audioRef})
+			_, _ = w.Write(raw)
+		case "/media/ep1.mp3":
+			if r.Header.Get("Referer") != "https://audio-ref.example" {
+				http.Error(w, "hotlink blocked", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			http.ServeContent(w, r, "ep1.mp3", time.Unix(1700000000, 0), bytes.NewReader(audioPayload))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	dataDir := t.TempDir()
+	ts, srv := newTestRelayServer(t, dataDir, 0)
+	reqAuth := true
+	clientKey := "audio-client-secret-key"
+	if _, _, err := srv.Cfg.Apply(config.SettingsPatch{
+		RequireClientAuth: &reqAuth,
+		ClientAPIKey:      &clientKey,
+	}); err != nil {
+		t.Fatalf("apply client auth failed: %v", err)
+	}
+
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "有声听书测试源",
+		"bookSourceType": legado.BookSourceTypeAudio,
+		"searchUrl":      upstream.URL + "/search?q={{key}}",
+		"ruleSearch": map[string]any{
+			"bookList": "$.list",
+			"name":     "$.name",
+			"author":   "$.author",
+			"bookUrl":  "$.bookUrl",
+		},
+		"ruleBookInfo": map[string]any{
+			"name":   "$.name",
+			"tocUrl": "$.tocUrl",
+		},
+		"ruleToc": map[string]any{
+			"chapterList": "$.list",
+			"chapterName": "$.title",
+			"chapterUrl":  "$.url",
+		},
+		"ruleContent": map[string]any{
+			"content": "$.url",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import audio source failed: %d", impResp.StatusCode)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+	authHdr := map[string]string{"Authorization": "Bearer " + clientKey}
+
+	// 1. 搜索返回 BookTypeAudio (32)
+	sResp, sBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=星海", authHdr)
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("audio search failed: %d %v", sResp.StatusCode, sBody)
+	}
+	book0 := sBody["data"].([]any)[0].(map[string]any)
+	if int(book0["type"].(float64)) != legado.BookTypeAudio {
+		t.Fatalf("expected BookTypeAudio (32), got %v", book0["type"])
+	}
+
+	// 2. 获取章节音频 URL：应自动改写为带 HMAC 签名与 kind=audio 的 /api/v1/asset 地址且不暴露明文 API Key
+	cResp, cBody := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ep/1"), authHdr)
+	if cResp.StatusCode != http.StatusOK {
+		t.Fatalf("audio content failed: %d %v", cResp.StatusCode, cBody)
+	}
+	audioAssetURL := cBody["data"].(map[string]any)["content"].(string)
+	if !strings.Contains(audioAssetURL, "/api/v1/asset?") || !strings.Contains(audioAssetURL, "kind=audio") || !strings.Contains(audioAssetURL, "sig=") {
+		t.Fatalf("expected signed kind=audio asset url, got: %s", audioAssetURL)
+	}
+	if strings.Contains(audioAssetURL, clientKey) {
+		t.Fatalf("audio asset url must not leak plaintext API key: %s", audioAssetURL)
+	}
+
+	// 3. 模拟浏览器 <audio> 发起 Range: bytes=1024-2047（不带 Authorization 头）
+	reqRange, _ := http.NewRequest(http.MethodGet, audioAssetURL, nil)
+	reqRange.Header.Set("Range", "bytes=1024-2047")
+	rRes, err := http.DefaultClient.Do(reqRange)
+	if err != nil {
+		t.Fatalf("range request failed: %v", err)
+	}
+	chunk, _ := io.ReadAll(rRes.Body)
+	_ = rRes.Body.Close()
+	if rRes.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d (%s)", rRes.StatusCode, string(chunk))
+	}
+	if rRes.Header.Get("Content-Range") != "bytes 1024-2047/65536" {
+		t.Fatalf("unexpected Content-Range: %q", rRes.Header.Get("Content-Range"))
+	}
+	if !strings.HasPrefix(rRes.Header.Get("Content-Type"), "audio/mpeg") {
+		t.Fatalf("unexpected Content-Type: %q", rRes.Header.Get("Content-Type"))
+	}
+	if !bytes.Equal(chunk, audioPayload[1024:2048]) {
+		t.Fatalf("range payload mismatch: len=%d", len(chunk))
+	}
+
+	// 4. HEAD 探测返回 200 与完整 Content-Length
+	reqHead, _ := http.NewRequest(http.MethodHead, audioAssetURL, nil)
+	hRes, err := http.DefaultClient.Do(reqHead)
+	if err != nil {
+		t.Fatalf("head request failed: %v", err)
+	}
+	_ = hRes.Body.Close()
+	if hRes.StatusCode != http.StatusOK || hRes.Header.Get("Content-Length") != "65536" {
+		t.Fatalf("expected HEAD 200 Content-Length=65536, got %d len=%q", hRes.StatusCode, hRes.Header.Get("Content-Length"))
+	}
+
+	// 5. 篡改 kind 参数必须因 HMAC 校验失败被 401 拒绝
+	tampered := strings.Replace(audioAssetURL, "kind=audio", "kind=image", 1)
+	tRes, err := http.Get(tampered)
+	if err != nil {
+		t.Fatalf("tampered kind request failed: %v", err)
+	}
+	_ = tRes.Body.Close()
+	if tRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on tampered kind, got %d", tRes.StatusCode)
+	}
+}

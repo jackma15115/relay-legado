@@ -906,6 +906,22 @@ func (s *Store) invalidateAuthGroupCachesLocked(authOwnerID string) {
 	}
 }
 
+// InvalidateAuthGroupCaches 清空指定书源及其共享登录态同组所有实例的响应缓存。
+func (s *Store) InvalidateAuthGroupCaches(sourceID string) {
+	s.mu.RLock()
+	ownerID := s.resolveAuthOwnerIDLocked(sourceID)
+	ids := []string{ownerID}
+	for id := range s.sources {
+		if id != ownerID && s.resolveAuthOwnerIDLocked(id) == ownerID {
+			ids = append(ids, id)
+		}
+	}
+	s.mu.RUnlock()
+	for _, id := range ids {
+		s.InvalidateSourceCaches(id)
+	}
+}
+
 func (s *Store) DeleteSource(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

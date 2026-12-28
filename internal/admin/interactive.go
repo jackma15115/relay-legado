@@ -183,8 +183,8 @@ func (h *Handler) writeActionDone(w http.ResponseWriter, managed store.ManagedSo
 		})
 		return
 	}
-	h.store.InvalidateSourceCaches(managed.ID)
-	h.stats.Log("auth", "执行书源交互动作: "+managed.Source.BookSourceName)
+	h.store.InvalidateAuthGroupCaches(managed.ID)
+	h.stats.Log("auth", "执行书源交互动作: "+managed.PublicName())
 	var data any
 	var logs []legado.DebugLogEntry
 	var toasts []string

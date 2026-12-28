@@ -283,13 +283,15 @@ func (s *Server) checkClientAuth(r *http.Request) bool {
 	return config.SubtleEqual(candidate, set.ClientAPIKey)
 }
 
-func computeAssetSig(apiKey, sourceID, rawURL, isCover, expStr string) string {
+func computeAssetSig(apiKey, sourceID, rawURL, isCover, kind, expStr string) string {
 	mac := hmac.New(sha256.New, []byte(apiKey))
 	mac.Write([]byte(sourceID))
 	mac.Write([]byte{0})
 	mac.Write([]byte(rawURL))
 	mac.Write([]byte{0})
 	mac.Write([]byte(isCover))
+	mac.Write([]byte{0})
+	mac.Write([]byte(kind))
 	mac.Write([]byte{0})
 	mac.Write([]byte(expStr))
 	return hex.EncodeToString(mac.Sum(nil))[:32]
@@ -311,6 +313,7 @@ func (s *Server) verifyAssetSig(r *http.Request, apiKey string) bool {
 		strings.TrimSpace(q.Get("source")),
 		strings.TrimSpace(q.Get("url")),
 		strings.TrimSpace(q.Get("cover")),
+		strings.ToLower(strings.TrimSpace(q.Get("kind"))),
 		expStr,
 	)
 	return config.SubtleEqual(sig, expected)
@@ -451,7 +454,7 @@ func (s *Server) buildContentAPIURL(base, sourceID, chRef, bookRef, chURL string
 		"&url=" + url.QueryEscape(chURL)
 }
 
-func (s *Server) buildAssetProxyURL(base, sourceID, rawAssetURL string, isCover bool) string {
+func (s *Server) buildAssetProxyURLWithKind(base, sourceID, rawAssetURL string, isCover bool, kind string) string {
 	trimmed := strings.TrimSpace(rawAssetURL)
 	if trimmed == "" {
 		return ""
@@ -460,17 +463,25 @@ func (s *Server) buildAssetProxyURL(base, sourceID, rawAssetURL string, isCover 
 	if isCover {
 		coverFlag = "1"
 	}
+	normKind := strings.ToLower(strings.TrimSpace(kind))
 	out := base + "/api/v1/asset?source=" + url.QueryEscape(sourceID) + "&url=" + url.QueryEscape(trimmed)
 	if coverFlag != "" {
 		out += "&cover=1"
 	}
+	if normKind != "" {
+		out += "&kind=" + url.QueryEscape(normKind)
+	}
 	set := s.Cfg.Snapshot()
 	if set.RequireClientAuth && strings.TrimSpace(set.ClientAPIKey) != "" {
 		expStr := strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10)
-		sig := computeAssetSig(set.ClientAPIKey, sourceID, trimmed, coverFlag, expStr)
+		sig := computeAssetSig(set.ClientAPIKey, sourceID, trimmed, coverFlag, normKind, expStr)
 		out += "&exp=" + expStr + "&sig=" + sig
 	}
 	return out
+}
+
+func (s *Server) buildAssetProxyURL(base, sourceID, rawAssetURL string, isCover bool) string {
+	return s.buildAssetProxyURLWithKind(base, sourceID, rawAssetURL, isCover, "")
 }
 
 func (s *Server) buildCoverProxyURL(base, sourceID, coverURL string) string {
@@ -1179,14 +1190,24 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 默认将正文中的 <img src="..."> 改写为 Relay /api/v1/asset 代理地址，解决漫画/插图防盗链与 imageDecode；
-	// 传 proxyImage=0 / false 时返回原始上游地址。缓存中始终保存未改写原文，确保签名与 Host 始终实时有效。
+	// 音频章节默认将直链改写为支持 HTTP Range 流式透传的 /api/v1/asset?...&kind=audio 地址（m3u8 播放列表保留直链）。
+	// 传 proxyImage=0 / proxyAudio=0 可关闭对应改写；缓存中始终保存未改写原文，确保签名与 Host 始终实时有效。
 	proxyImgParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proxyImage")))
 	shouldProxyImg := proxyImgParam != "0" && proxyImgParam != "false" && proxyImgParam != "off"
+	proxyAudioParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proxyAudio")))
+	shouldProxyAudio := proxyAudioParam != "0" && proxyAudioParam != "false" && proxyAudioParam != "off"
+	isAudioBook := (book.Type&legado.BookTypeAudio) != 0 || managed.PublicType() == legado.BookSourceTypeAudio
+
 	outputText := text
-	if shouldProxyImg && strings.Contains(strings.ToLower(text), "<img") {
-		base := s.resolveBaseURL(r)
-		if base != "" {
-			outputText = legado.RewriteContentImgSrc(text, func(rawSrc string) string {
+	base := s.resolveBaseURL(r)
+	if base != "" {
+		if shouldProxyAudio {
+			if rawAudioSrc, ok := extractProxyableAudioURL(outputText, isAudioBook); ok {
+				outputText = s.buildAssetProxyURLWithKind(base, managed.ID, rawAudioSrc, false, "audio")
+			}
+		}
+		if shouldProxyImg && strings.Contains(strings.ToLower(outputText), "<img") {
+			outputText = legado.RewriteContentImgSrc(outputText, func(rawSrc string) string {
 				return s.buildAssetProxyURL(base, managed.ID, rawSrc, false)
 			})
 		}
@@ -1220,6 +1241,35 @@ func parseSourceStaticHeaders(rawHeader string) map[string]string {
 	return out
 }
 
+func extractProxyableAudioURL(content string, isAudioBook bool) (string, bool) {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return "", false
+	}
+	if !strings.HasPrefix(strings.ToLower(trimmed), "http://") && !strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+		return "", false
+	}
+	targetURL, _ := legado.SplitURLAndOption(trimmed)
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	lowPath := strings.ToLower(u.Path)
+	// HLS .m3u8 播放列表含相对 .ts 分片地址，保留直链交由客户端播放器原生解析
+	if strings.HasSuffix(lowPath, ".m3u8") {
+		return "", false
+	}
+	if isAudioBook {
+		return trimmed, true
+	}
+	for _, ext := range []string{".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac", ".weba", ".amr"} {
+		if strings.HasSuffix(lowPath, ext) {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
 	if code != 0 {
@@ -1232,10 +1282,11 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isCover := isQueryTrue(r.URL.Query().Get("cover"))
+	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
 
 	targetURL, optJSON := legado.SplitURLAndOption(rawAssetURL)
 	if strings.TrimSpace(targetURL) == "" {
-		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的图片 url 参数"})
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的资源 url 参数"})
 		return
 	}
 
@@ -1243,7 +1294,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		"User-Agent": legado.DefaultUserAgent,
 		"Referer":    managed.Source.BookSourceURL,
 	}
-	// 合并书源静态 header、已保存 loginHeader 与图片 URL 选项内的自定义 headers（后者优先级最高）
+	// 合并书源静态 header、已保存 loginHeader 与资源 URL 选项内的自定义 headers（后者优先级最高）
 	for k, v := range parseSourceStaticHeaders(managed.Source.Header) {
 		headers[k] = v
 	}
@@ -1272,6 +1323,67 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	}
 
 	policy := s.Runner.SSRFPolicy()
+
+	// 流式音频/媒体透传模式：零内存缓冲，原生透传 Range / 206 断点续传，适配 2C1G 内存预算
+	if kind == "audio" || kind == "media" {
+		if rng := strings.TrimSpace(r.Header.Get("Range")); rng != "" {
+			headers["Range"] = rng
+		}
+		if ifRng := strings.TrimSpace(r.Header.Get("If-Range")); ifRng != "" {
+			headers["If-Range"] = ifRng
+		}
+		method := http.MethodGet
+		if r.Method == http.MethodHead {
+			method = http.MethodHead
+		}
+		stream, err := netx.FetchStream(r.Context(), netx.Request{
+			URL:             targetURL,
+			Method:          method,
+			Headers:         headers,
+			FollowRedirects: true,
+		}, policy)
+		if err != nil {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		defer stream.Body.Close()
+
+		if stream.Status == http.StatusRequestedRangeNotSatisfiable {
+			if cr := stream.Headers.Get("Content-Range"); cr != "" {
+				w.Header().Set("Content-Range", cr)
+			}
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if stream.Status >= 400 {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": fmt.Sprintf("上游媒体返回 HTTP %d", stream.Status)})
+			return
+		}
+
+		ct := strings.ToLower(strings.TrimSpace(stream.Headers.Get("Content-Type")))
+		if strings.HasPrefix(ct, "text/html") {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上游返回 HTML 页面而非音频资源（可能触发防盗链或需登录）"})
+			return
+		}
+		if ct == "" {
+			ct = "audio/mpeg"
+		}
+		w.Header().Set("Content-Type", ct)
+		for _, hk := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+			if v := stream.Headers.Get(hk); v != "" {
+				w.Header().Set(hk, v)
+			}
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.WriteHeader(stream.Status)
+		if method != http.MethodHead {
+			buf := make([]byte, 32<<10)
+			_, _ = io.CopyBuffer(w, stream.Body, buf)
+		}
+		return
+	}
+
 	const maxAssetBytes int64 = 15 << 20 // 单图上限 15 MiB，避免 2C1G 内存峰值失控
 	if policy.MaxResponseBytes <= 0 || policy.MaxResponseBytes > maxAssetBytes {
 		policy.MaxResponseBytes = maxAssetBytes

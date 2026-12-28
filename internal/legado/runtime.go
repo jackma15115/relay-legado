@@ -899,7 +899,7 @@ func parseDataHTMLURL(rawURL string) (string, bool) {
 		}
 		return payload, true
 	}
-	if unesc, err := url.QueryUnescape(payload); err == nil {
+	if unesc, err := url.PathUnescape(payload); err == nil {
 		return unesc, true
 	}
 	return payload, true

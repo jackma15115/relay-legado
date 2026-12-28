@@ -549,8 +549,15 @@ func ExecContent(session *JSSession, book BookContext, chapter SourceChapter, ne
 		if imgBase == "" {
 			imgBase = session.Source.BookSourceURL
 		}
+		rawOut := toString(val)
+		var out string
+		if (b.Type & (BookTypeAudio | BookTypeVideo)) != 0 {
+			out = strings.TrimSpace(rawOut)
+		} else {
+			out = FormatHTMLKeepImg(rawOut, imgBase)
+		}
 		return &ExecutionResult[string]{
-			Data:      FormatHTMLKeepImg(toString(val), imgBase),
+			Data:      out,
 			Logs:      session.Logs,
 			Mutations: session.KV.BuildMutations(session.CookieJar),
 		}, nil

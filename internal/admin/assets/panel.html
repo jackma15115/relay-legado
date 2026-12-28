@@ -1025,15 +1025,30 @@ function showLoginOutput(res) {
 }
 
 function injectDomCaptureBridge(rawHtml) {
+  const errProbe = '<script>(function(){' +
+    'function show(m){var render=function(){try{var el=document.getElementById("__relay_err");if(!el){el=document.createElement("pre");el.id="__relay_err";el.style.cssText="margin:12px;padding:10px;border-radius:8px;background:#3b1720;color:#fecaca;font-size:12px;white-space:pre-wrap;word-break:break-word";(document.body||document.documentElement).prepend(el);}el.textContent+=(el.textContent?"\\n":"")+"[页面脚本错误] "+m;}catch(_){}};if(document.body)render();else document.addEventListener("DOMContentLoaded",render,{once:true});}' +
+    'window.addEventListener("error",function(e){show(e.message||(e.error&&e.error.message)||"unknown");});' +
+    'window.addEventListener("unhandledrejection",function(e){show((e.reason&&e.reason.message)||String(e.reason||"promise rejected"));});' +
+  '})();<\/script>';
   const bridge = '<script>(function(){' +
     'function send(cancelled){try{parent.postMessage({__legadoBrowserDone:true,cancelled:!!cancelled,html:document.documentElement.outerHTML},"*");}catch(e){}}' +
     'window.close=function(){send(false);};' +
     'window.addEventListener("message",function(e){if(e.data&&e.data.__legadoCaptureDom){send(false);}});' +
   '})();<\/script>';
-  if (/<\/body>/i.test(rawHtml)) {
-    return rawHtml.replace(/<\/body>/i, () => bridge + '</body>');
+  let out = rawHtml;
+  const headMatch = /<head\b[^>]*>/i.exec(out);
+  if (headMatch) {
+    const pos = headMatch.index + headMatch[0].length;
+    out = out.slice(0, pos) + errProbe + out.slice(pos);
+  } else {
+    out = errProbe + out;
   }
-  return rawHtml + bridge;
+  const low = out.toLowerCase();
+  const idx = low.lastIndexOf('</body>');
+  if (idx >= 0) {
+    return out.slice(0, idx) + bridge + out.slice(idx);
+  }
+  return out + bridge;
 }
 
 function setLoginBusy(busy, label) {
@@ -1057,9 +1072,13 @@ function handleLoginActionResponse(res, fallbackMsg) {
   STATE.interaction = null;
   if (res && res.state) {
     const st = res.state;
+    const item = STATE.sources.find(s => s.id === STATE.activeSourceId);
+    const sharedNote = item && item.authSourceId
+      ? '（Cookie / LoginHeader / DeviceID 与「' + (item.authSourceName || item.authSourceId) + '」实时共享，仅 sourceVariable 本实例独立）'
+      : '';
     document.getElementById('login-state-bar').textContent =
       '当前状态：Cookie 域 ' + (st.cookieDomains && st.cookieDomains.length ? st.cookieDomains.join(', ') : '无') +
-      ' · KV 条目 ' + (st.kvCount || 0) + ' · LoginHeader: ' + (st.hasLoginHeader ? '已配置' : '无');
+      ' · KV 条目 ' + (st.kvCount || 0) + ' · LoginHeader: ' + (st.hasLoginHeader ? '已配置' : '无') + sharedNote;
     document.getElementById('man-var').value = st.variable || '';
   }
   showLoginOutput(res);

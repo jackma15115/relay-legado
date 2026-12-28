@@ -121,12 +121,24 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+type StreamResponse struct {
+	URL        string
+	Status     int
+	StatusText string
+	Headers    http.Header
+	Body       io.ReadCloser
+	Redirected bool
+}
+
 var (
 	dnsCacheMu sync.RWMutex
 	dnsCache   = make(map[string]dnsCacheEntry)
 
 	clientPoolMu sync.RWMutex
 	clientPool   = make(map[string]*http.Client)
+
+	streamClientPoolMu sync.RWMutex
+	streamClientPool   = make(map[string]*http.Client)
 )
 
 func evictDNSCache(host string) {
@@ -382,6 +394,141 @@ func getPooledClient(policy SSRFPolicy) *http.Client {
 	clientPool[key] = client
 	clientPoolMu.Unlock()
 	return client
+}
+
+func getStreamClient(policy SSRFPolicy) *http.Client {
+	key, policyCopy := policyPoolKey(policy)
+	streamClientPoolMu.RLock()
+	if c, ok := streamClientPool[key]; ok {
+		streamClientPoolMu.RUnlock()
+		return c
+	}
+	streamClientPoolMu.RUnlock()
+
+	tr := &http.Transport{
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		MaxConnsPerHost:       16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return dialWithPolicy(dctx, network, addr, policyCopy)
+		},
+	}
+	client := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	streamClientPoolMu.Lock()
+	if existing, ok := streamClientPool[key]; ok {
+		streamClientPoolMu.Unlock()
+		return existing
+	}
+	if len(streamClientPool) >= maxPooledClients {
+		for k, old := range streamClientPool {
+			if oldTr, ok := old.Transport.(*http.Transport); ok {
+				oldTr.CloseIdleConnections()
+			}
+			delete(streamClientPool, k)
+		}
+	}
+	streamClientPool[key] = client
+	streamClientPoolMu.Unlock()
+	return client
+}
+
+// FetchStream 执行带 SSRF 防护与逐跳重定向校验的流式 HTTP 请求（不将响应体缓存在内存，适合音频/媒体 Range 透传）。
+// 调用方负责关闭返回的 StreamResponse.Body。
+func FetchStream(ctx context.Context, spec Request, policy SSRFPolicy) (*StreamResponse, error) {
+	method := strings.ToUpper(strings.TrimSpace(spec.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	curURL := spec.URL
+	curMethod := method
+	curHeaders := make(map[string]string, len(spec.Headers))
+	for k, v := range spec.Headers {
+		curHeaders[k] = v
+	}
+
+	redirected := false
+	client := getStreamClient(policy)
+
+	for hop := 0; hop <= maxRedirects; hop++ {
+		parsedURL, err := validateURLHost(ctx, curURL, policy)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, curMethod, sanitizeRequestURL(parsedURL), nil)
+		if err != nil {
+			return nil, err
+		}
+		hasAcceptEnc := false
+		for k, v := range curHeaders {
+			if strings.EqualFold(k, "Host") {
+				continue
+			}
+			if strings.EqualFold(k, "Accept-Encoding") {
+				hasAcceptEnc = true
+			}
+			req.Header.Set(k, v)
+		}
+		if !hasAcceptEnc {
+			// 流式媒体强制 identity，避免透明压缩破坏 Range 字节偏移与 Content-Length
+			req.Header.Set("Accept-Encoding", "identity")
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		loc := resp.Header.Get("Location")
+		if spec.FollowRedirects && loc != "" &&
+			(resp.StatusCode == 301 || resp.StatusCode == 302 || resp.StatusCode == 303 || resp.StatusCode == 307 || resp.StatusCode == 308) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+
+			if hop == maxRedirects {
+				return nil, fmt.Errorf("重定向次数超过上限 (%d)", maxRedirects)
+			}
+			nextU, err := parsedURL.Parse(loc)
+			if err != nil {
+				return nil, fmt.Errorf("非法重定向 Location: %s", loc)
+			}
+			if !strings.EqualFold(nextU.Scheme, parsedURL.Scheme) || !strings.EqualFold(nextU.Host, parsedURL.Host) {
+				for k := range curHeaders {
+					if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Cookie") || strings.EqualFold(k, "Proxy-Authorization") {
+						delete(curHeaders, k)
+					}
+				}
+			}
+			if resp.StatusCode == 303 || ((resp.StatusCode == 301 || resp.StatusCode == 302) && curMethod == http.MethodPost) {
+				curMethod = http.MethodGet
+			}
+			curURL = nextU.String()
+			redirected = true
+			continue
+		}
+
+		return &StreamResponse{
+			URL:        parsedURL.String(),
+			Status:     resp.StatusCode,
+			StatusText: resp.Status,
+			Headers:    resp.Header,
+			Body:       resp.Body,
+			Redirected: redirected,
+		}, nil
+	}
+
+	return nil, errors.New("重定向循环异常结束")
 }
 
 func readLimitedBytes(r io.Reader, limit int64) ([]byte, error) {
