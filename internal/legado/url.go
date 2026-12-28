@@ -133,6 +133,40 @@ type URLOption struct {
 	Type    string `json:"type"`
 }
 
+func SplitURLAndOption(raw string) (string, string) {
+	return splitURLAndOption(raw)
+}
+
+// ParseURLOptionHeaders 从 Legado URL 尾部 JSON 选项中提取 headers 映射。
+func ParseURLOptionHeaders(optJSON string) map[string]string {
+	out := make(map[string]string)
+	if strings.TrimSpace(optJSON) == "" {
+		return out
+	}
+	var opt URLOption
+	if err := json.Unmarshal([]byte(optJSON), &opt); err != nil || opt.Headers == nil {
+		return out
+	}
+	switch hv := opt.Headers.(type) {
+	case map[string]any:
+		for k, v := range hv {
+			if strings.TrimSpace(k) != "" {
+				out[k] = fmt.Sprint(v)
+			}
+		}
+	case string:
+		var hm map[string]any
+		if json.Unmarshal([]byte(hv), &hm) == nil {
+			for k, v := range hm {
+				if strings.TrimSpace(k) != "" {
+					out[k] = fmt.Sprint(v)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func splitURLAndOption(raw string) (string, string) {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasSuffix(trimmed, "}") {

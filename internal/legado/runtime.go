@@ -373,6 +373,77 @@ func (s *JSSession) Eval(code string, bindings map[string]any, includeJSLib bool
 	return s.evalInternal(code, bindings, nil, includeJSLib, false)
 }
 
+// EvalBytes 执行返回字节数组的脚本（用于 ruleContent.imageDecode / coverDecodeJs）。
+func (s *JSSession) EvalBytes(code string, bindings map[string]any, includeJSLib bool) ([]byte, error) {
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return nil, nil
+	}
+	snippetProg, err := compileSnippetProgram(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	pvm, err := s.acquireVM(includeJSLib)
+	if err != nil {
+		return nil, err
+	}
+	vm := pvm.vm
+	if err := s.registerActiveVM(vm); err != nil {
+		return nil, err
+	}
+	reuse := false
+	defer func() {
+		s.unregisterActiveVM(vm)
+		if reuse {
+			s.releaseVM(pvm)
+		}
+	}()
+
+	for _, prevKey := range pvm.lastBindingKeys {
+		if prevKey == "baseUrl" {
+			continue
+		}
+		_ = vm.Set(prevKey, goja.Undefined())
+	}
+	_ = vm.Set("baseUrl", s.Source.BookSourceURL)
+	pvm.lastBindingKeys = pvm.lastBindingKeys[:0]
+	pvm.rc = nil
+	pvm.currentContent = nil
+	pvm.inHeaderEval = false
+
+	var bookSync func()
+	for k, v := range bindings {
+		pvm.lastBindingKeys = append(pvm.lastBindingKeys, k)
+		switch x := v.(type) {
+		case []byte:
+			_ = vm.Set(k, bytesToJSUint8Array(vm, x))
+		case *BookContext:
+			if x != nil {
+				obj, syncFn := buildBookJSProxy(vm, x)
+				bookSync = syncFn
+				_ = vm.Set(k, obj)
+			} else {
+				_ = vm.Set(k, goja.Null())
+			}
+		default:
+			_ = vm.Set(k, v)
+		}
+	}
+
+	val, runErr := vm.RunProgram(snippetProg)
+	if bookSync != nil {
+		bookSync()
+	}
+	if runErr != nil {
+		return nil, s.translateGojaErr(runErr)
+	}
+	reuse = true
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		val = vm.Get("result")
+	}
+	return jsValToBytes(vm, val), nil
+}
+
 func (s *JSSession) EvalWithRule(code string, bindings map[string]any, rc *RuleContext) (any, error) {
 	return s.evalInternal(code, bindings, rc, true, false)
 }
@@ -530,6 +601,8 @@ func (s *JSSession) evalInternal(code string, bindings map[string]any, rc *RuleC
 	for k, v := range bindings {
 		pvm.lastBindingKeys = append(pvm.lastBindingKeys, k)
 		switch x := v.(type) {
+		case []byte:
+			_ = vm.Set(k, bytesToJSUint8Array(vm, x))
 		case *BookContext:
 			if x != nil {
 				obj, syncFn := buildBookJSProxy(vm, x)

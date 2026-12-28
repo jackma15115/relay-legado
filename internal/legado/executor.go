@@ -542,8 +542,15 @@ func ExecContent(session *JSSession, book BookContext, chapter SourceChapter, ne
 		if err != nil {
 			return nil, err
 		}
+		imgBase := ch.URL
+		if imgBase == "" {
+			imgBase = ch.BaseURL
+		}
+		if imgBase == "" {
+			imgBase = session.Source.BookSourceURL
+		}
 		return &ExecutionResult[string]{
-			Data:      formatHTMLToText(toString(val)),
+			Data:      FormatHTMLKeepImg(toString(val), imgBase),
 			Logs:      session.Logs,
 			Mutations: session.KV.BuildMutations(session.CookieJar),
 		}, nil
@@ -563,7 +570,13 @@ func ExecContent(session *JSSession, book BookContext, chapter SourceChapter, ne
 	}
 	rc := NewRuleContext(session, resp.Body, resp.URL, &b, &ch)
 	rc.NextChapterURL = nextChapterURL
-	cleaned := formatHTMLToText(rc.GetString(rule.Content, false))
+	rawContent := rc.GetString(rule.Content, false)
+	var cleaned string
+	if (b.Type & (BookTypeAudio | BookTypeVideo)) != 0 {
+		cleaned = strings.TrimSpace(rawContent)
+	} else {
+		cleaned = FormatHTMLKeepImg(rawContent, resp.URL)
+	}
 	if ctxErr := session.Ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -593,6 +606,41 @@ func ExecContent(session *JSSession, book BookContext, chapter SourceChapter, ne
 		RefreshExplore: session.RefreshExplore,
 		HasFetchError:  session.LastFetchError() != nil,
 		Mutations:      session.KV.BuildMutations(session.CookieJar),
+	}, nil
+}
+
+// ExecImageDecode 执行书源的 ruleContent.imageDecode 或 coverDecodeJs 图片字节解密。
+func ExecImageDecode(session *JSSession, book *BookContext, src string, rawBytes []byte, isCover bool) (*ExecutionResult[[]byte], error) {
+	var ruleJS string
+	if isCover {
+		ruleJS = strings.TrimSpace(session.Source.CoverDecodeJS)
+	} else if session.Source.RuleContent != nil {
+		ruleJS = strings.TrimSpace(session.Source.RuleContent.ImageDecode)
+	}
+	if ruleJS == "" {
+		return &ExecutionResult[[]byte]{
+			Data:      rawBytes,
+			Logs:      session.Logs,
+			Mutations: session.KV.BuildMutations(session.CookieJar),
+		}, nil
+	}
+
+	decoded, err := session.EvalBytes(ruleJS, map[string]any{
+		"result": rawBytes,
+		"src":    src,
+		"book":   book,
+	}, true)
+	if err != nil {
+		return nil, fmt.Errorf("图片解密脚本执行失败: %w", err)
+	}
+	if len(decoded) == 0 {
+		return nil, errors.New("图片解密脚本返回空数据")
+	}
+	return &ExecutionResult[[]byte]{
+		Data:      decoded,
+		Logs:      session.Logs,
+		Toasts:    session.Toasts,
+		Mutations: session.KV.BuildMutations(session.CookieJar),
 	}, nil
 }
 

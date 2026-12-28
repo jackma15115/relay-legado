@@ -120,6 +120,11 @@ func buildThinBookSource(in ThinSourceInput, opts ThinSourceOptions) BookSource 
 		BookURL:     "$.bookApiUrl",
 	}
 
+	imageStyle := ""
+	if src.RuleContent != nil {
+		imageStyle = strings.TrimSpace(src.RuleContent.ImageStyle)
+	}
+
 	out := BookSource{
 		BookSourceURL:     base + "/api/v1/s/" + url.PathEscape(id),
 		BookSourceName:    sourceName,
@@ -149,8 +154,9 @@ func buildThinBookSource(in ThinSourceInput, opts ThinSourceOptions) BookSource 
 			IsVip:       "$.isVip",
 		},
 		RuleContent: &ContentRule{
-			Title:   "$.data.title",
-			Content: "$.data.content",
+			Title:      "$.data.title",
+			Content:    "$.data.content",
+			ImageStyle: imageStyle,
 		},
 	}
 	if hasSearch {

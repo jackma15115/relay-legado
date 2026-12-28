@@ -1593,3 +1593,149 @@ $.items`,
 		t.Fatalf("expected real chapter to have contentApiUrl, got %+v", ch1)
 	}
 }
+
+func TestComicKeepImgSignedAssetProxyAndImageDecode(t *testing.T) {
+	// 合法 1x1 PNG 字节并做 XOR 0x42 混淆模拟加密漫画图
+	plainPNG := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xDE,
+	}
+	encryptedPNG := make([]byte, len(plainPNG))
+	for i, b := range plainPNG {
+		encryptedPNG[i] = b ^ 0x42
+	}
+
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body><div class="item"><a class="name" href="/comic/1">星海漫画</a><span class="author">画师甲</span></div></body></html>`))
+		case "/comic/1":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body><h1>星海漫画</h1><div class="toc"><a href="/ch/1">第1话 启程</a></div></body></html>`))
+		case "/ch/1":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprintf(w, `<html><body><div id="pages"><img data-original="%s/img/1.enc,{&quot;headers&quot;:{&quot;Referer&quot;:&quot;https://custom-ref.example&quot;}}" /></div></body></html>`, upstreamURL)
+		case "/img/1.enc":
+			if r.Header.Get("Referer") != "https://custom-ref.example" {
+				http.Error(w, "hotlink forbidden: "+r.Header.Get("Referer"), http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(encryptedPNG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	dataDir := t.TempDir()
+	ts, srv := newTestRelayServer(t, dataDir, 0)
+	// 开启客户端鉴权，验证 /api/v1/asset 走 HMAC 签名且不暴露明文 API Key
+	reqAuth := true
+	clientKey := "comic-client-key-secret"
+	if _, _, err := srv.Cfg.Apply(config.SettingsPatch{
+		RequireClientAuth: &reqAuth,
+		ClientAPIKey:      &clientKey,
+	}); err != nil {
+		t.Fatalf("apply client auth config failed: %v", err)
+	}
+
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "加密漫画源测试",
+		"bookSourceType": legado.BookSourceTypeImage,
+		"searchUrl":      upstream.URL + "/search?q={{key}}",
+		"ruleSearch": map[string]any{
+			"bookList": ".item",
+			"name":     "a.name@text",
+			"author":   ".author@text",
+			"bookUrl":  "a.name@href",
+		},
+		"ruleBookInfo": map[string]any{
+			"name": "h1@text",
+		},
+		"ruleToc": map[string]any{
+			"chapterList": ".toc a",
+			"chapterName": "text",
+			"chapterUrl":  "href",
+		},
+		"ruleContent": map[string]any{
+			"content":    "#pages@html",
+			"imageStyle": "FULL",
+			"imageDecode": `
+				var out = new Uint8Array(result.length);
+				for (var i = 0; i < result.length; i++) out[i] = result[i] ^ 0x42;
+				out;
+			`,
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import comic source failed: %d", impResp.StatusCode)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+	authHdr := map[string]string{"Authorization": "Bearer " + clientKey}
+
+	// 1. 搜索返回 type=64 (BookTypeImage)
+	sResp, sBody := getJSON(t, ts.URL+"/api/v1/search?source="+sourceID+"&q=星海", authHdr)
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("comic search failed: %d %v", sResp.StatusCode, sBody)
+	}
+	book0 := sBody["data"].([]any)[0].(map[string]any)
+	if int(book0["type"].(float64)) != legado.BookTypeImage {
+		t.Fatalf("expected BookTypeImage (64), got %v", book0["type"])
+	}
+
+	// 2. 拉取章节正文：应保留 <img> 并自动重写为带 HMAC 签名的 /api/v1/asset 地址（不含明文 clientKey）
+	cResp, cBody := getJSON(t, ts.URL+"/api/v1/content?source="+sourceID+"&url="+url.QueryEscape(upstream.URL+"/ch/1"), authHdr)
+	if cResp.StatusCode != http.StatusOK {
+		t.Fatalf("comic content failed: %d %v", cResp.StatusCode, cBody)
+	}
+	contentStr := cBody["data"].(map[string]any)["content"].(string)
+	if !strings.Contains(contentStr, "/api/v1/asset?") || !strings.Contains(contentStr, "sig=") {
+		t.Fatalf("expected rewritten signed /api/v1/asset url in content, got: %s", contentStr)
+	}
+	if strings.Contains(contentStr, clientKey) {
+		t.Fatalf("asset url must not leak plaintext client API key: %s", contentStr)
+	}
+
+	// 提取重写后的图片 URL
+	start := strings.Index(contentStr, `src="`) + 5
+	end := strings.Index(contentStr[start:], `"`)
+	assetURL := contentStr[start : start+end]
+
+	// 3. 浏览器裸请求签名后的 /api/v1/asset（不带 Authorization 头）应成功透传 Referer、执行 imageDecode 并返回 PNG
+	imgRes, err := http.Get(assetURL)
+	if err != nil {
+		t.Fatalf("fetch signed asset failed: %v", err)
+	}
+	imgBytes, _ := io.ReadAll(imgRes.Body)
+	_ = imgRes.Body.Close()
+	if imgRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for signed comic asset, got %d: %s", imgRes.StatusCode, string(imgBytes))
+	}
+	if !strings.HasPrefix(imgRes.Header.Get("Content-Type"), "image/png") {
+		t.Fatalf("expected image/png after decode, got %q", imgRes.Header.Get("Content-Type"))
+	}
+	if !bytes.Equal(imgBytes, plainPNG) {
+		t.Fatalf("decoded png mismatch: got %x want %x", imgBytes, plainPNG)
+	}
+
+	// 4. 篡改签名必须被 401 拦截
+	tamperedRes, err := http.Get(assetURL + "deadbeef")
+	if err != nil {
+		t.Fatalf("fetch tampered asset failed: %v", err)
+	}
+	_ = tamperedRes.Body.Close()
+	if tamperedRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on tampered sig, got %d", tamperedRes.StatusCode)
+	}
+}

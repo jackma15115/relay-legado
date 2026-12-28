@@ -106,6 +106,7 @@ type ContentRule struct {
 	NextContentURL string `json:"nextContentUrl,omitempty"`
 	ReplaceRegex   string `json:"replaceRegex,omitempty"`
 	ImageStyle     string `json:"imageStyle,omitempty"`
+	ImageDecode    string `json:"imageDecode,omitempty"`
 }
 
 // BookSource 对齐 Legado 书源实体 JSON 结构（兼容声明式书源与纯 JS mainJs 书源）。
@@ -124,6 +125,7 @@ type BookSource struct {
 	LoginURL          string        `json:"loginUrl,omitempty"`
 	LoginUI           string        `json:"loginUi,omitempty"`
 	LoginCheckJS      string        `json:"loginCheckJs,omitempty"`
+	CoverDecodeJS     string        `json:"coverDecodeJs,omitempty"`
 	BookSourceComment string        `json:"bookSourceComment,omitempty"`
 	VariableComment   string        `json:"variableComment,omitempty"`
 	LastUpdateTime    int64         `json:"lastUpdateTime,omitempty"`

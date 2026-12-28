@@ -3,6 +3,9 @@ package api
 import (
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackma15115/relay-legado/internal/admin"
 	"github.com/jackma15115/relay-legado/internal/config"
@@ -28,6 +32,7 @@ type BookItem struct {
 	SourceID      string `json:"sourceId"`
 	SourceName    string `json:"sourceName"`
 	Ref           string `json:"ref"`
+	Type          int    `json:"type,omitempty"`
 	BookURL       string `json:"bookUrl"`
 	BookAPIURL    string `json:"bookApiUrl"`
 	Name          string `json:"name"`
@@ -44,6 +49,7 @@ type BookDetail struct {
 	SourceID      string `json:"sourceId"`
 	SourceName    string `json:"sourceName"`
 	Ref           string `json:"ref"`
+	Type          int    `json:"type,omitempty"`
 	BookURL       string `json:"bookUrl"`
 	TocURL        string `json:"tocUrl"`
 	TocAPIURL     string `json:"tocApiUrl"`
@@ -254,6 +260,10 @@ func (s *Server) checkClientAuth(r *http.Request) bool {
 	if strings.TrimSpace(set.ClientAPIKey) == "" {
 		return false
 	}
+	// /api/v1/asset 允许通过短期 HMAC 签名访问，避免在 <img src> 中暴露明文客户端口令
+	if r.URL.Path == "/api/v1/asset" && s.verifyAssetSig(r, set.ClientAPIKey) {
+		return true
+	}
 	var candidate string
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		candidate = strings.TrimSpace(auth[7:])
@@ -271,6 +281,39 @@ func (s *Server) checkClientAuth(r *http.Request) bool {
 		return false
 	}
 	return config.SubtleEqual(candidate, set.ClientAPIKey)
+}
+
+func computeAssetSig(apiKey, sourceID, rawURL, isCover, expStr string) string {
+	mac := hmac.New(sha256.New, []byte(apiKey))
+	mac.Write([]byte(sourceID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(rawURL))
+	mac.Write([]byte{0})
+	mac.Write([]byte(isCover))
+	mac.Write([]byte{0})
+	mac.Write([]byte(expStr))
+	return hex.EncodeToString(mac.Sum(nil))[:32]
+}
+
+func (s *Server) verifyAssetSig(r *http.Request, apiKey string) bool {
+	q := r.URL.Query()
+	sig := strings.TrimSpace(q.Get("sig"))
+	expStr := strings.TrimSpace(q.Get("exp"))
+	if sig == "" || expStr == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || exp < time.Now().Unix() {
+		return false
+	}
+	expected := computeAssetSig(
+		apiKey,
+		strings.TrimSpace(q.Get("source")),
+		strings.TrimSpace(q.Get("url")),
+		strings.TrimSpace(q.Get("cover")),
+		expStr,
+	)
+	return config.SubtleEqual(sig, expected)
 }
 
 func (s *Server) resolveBaseURL(r *http.Request) string {
@@ -408,11 +451,30 @@ func (s *Server) buildContentAPIURL(base, sourceID, chRef, bookRef, chURL string
 		"&url=" + url.QueryEscape(chURL)
 }
 
-func (s *Server) buildCoverProxyURL(base, sourceID, coverURL string) string {
-	if strings.TrimSpace(coverURL) == "" {
+func (s *Server) buildAssetProxyURL(base, sourceID, rawAssetURL string, isCover bool) string {
+	trimmed := strings.TrimSpace(rawAssetURL)
+	if trimmed == "" {
 		return ""
 	}
-	return base + "/api/v1/asset?source=" + url.QueryEscape(sourceID) + "&url=" + url.QueryEscape(coverURL)
+	coverFlag := ""
+	if isCover {
+		coverFlag = "1"
+	}
+	out := base + "/api/v1/asset?source=" + url.QueryEscape(sourceID) + "&url=" + url.QueryEscape(trimmed)
+	if coverFlag != "" {
+		out += "&cover=1"
+	}
+	set := s.Cfg.Snapshot()
+	if set.RequireClientAuth && strings.TrimSpace(set.ClientAPIKey) != "" {
+		expStr := strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10)
+		sig := computeAssetSig(set.ClientAPIKey, sourceID, trimmed, coverFlag, expStr)
+		out += "&exp=" + expStr + "&sig=" + sig
+	}
+	return out
+}
+
+func (s *Server) buildCoverProxyURL(base, sourceID, coverURL string) string {
+	return s.buildAssetProxyURL(base, sourceID, coverURL, true)
 }
 
 func (s *Server) mapBookItems(base string, managed store.ManagedSource, raw []legado.SearchBook) []BookItem {
@@ -439,6 +501,7 @@ func (s *Server) mapBookItems(base string, managed store.ManagedSource, raw []le
 			SourceID:      managed.ID,
 			SourceName:    managed.PublicName(),
 			Ref:           ref,
+			Type:          b.Type,
 			BookURL:       b.BookURL,
 			BookAPIURL:    s.buildBookAPIURL(base, managed.ID, ref, b.BookURL),
 			Name:          b.Name,
@@ -926,6 +989,7 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 		SourceID:      managed.ID,
 		SourceName:    managed.PublicName(),
 		Ref:           ref,
+		Type:          updated.Type,
 		BookURL:       updated.BookURL,
 		TocURL:        tocURL,
 		TocAPIURL:     s.buildTocAPIURL(base, managed.ID, ref, tocURL),
@@ -1102,15 +1166,46 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 		text = val.(string)
 	}
 
+	// 默认将正文中的 <img src="..."> 改写为 Relay /api/v1/asset 代理地址，解决漫画/插图防盗链与 imageDecode；
+	// 传 proxyImage=0 / false 时返回原始上游地址。缓存中始终保存未改写原文，确保签名与 Host 始终实时有效。
+	proxyImgParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proxyImage")))
+	shouldProxyImg := proxyImgParam != "0" && proxyImgParam != "false" && proxyImgParam != "off"
+	outputText := text
+	if shouldProxyImg && strings.Contains(strings.ToLower(text), "<img") {
+		base := s.resolveBaseURL(r)
+		if base != "" {
+			outputText = legado.RewriteContentImgSrc(text, func(rawSrc string) string {
+				return s.buildAssetProxyURL(base, managed.ID, rawSrc, false)
+			})
+		}
+	}
+
 	writeAPIJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"source": managed.ID,
 		"data": map[string]any{
 			"title":   chapter.Title,
 			"url":     chapter.URL,
-			"content": text,
+			"content": outputText,
 		},
 	})
+}
+
+func parseSourceStaticHeaders(rawHeader string) map[string]string {
+	out := make(map[string]string)
+	trimmed := strings.TrimSpace(rawHeader)
+	if !strings.HasPrefix(trimmed, "{") {
+		return out
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err == nil {
+		for k, v := range m {
+			if strings.TrimSpace(k) != "" {
+				out[k] = fmt.Sprint(v)
+			}
+		}
+	}
+	return out
 }
 
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
@@ -1119,36 +1214,94 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
 		return
 	}
-	assetURL := strings.TrimSpace(r.URL.Query().Get("url"))
-	if assetURL == "" {
+	rawAssetURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if rawAssetURL == "" {
 		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 url 参数"})
+		return
+	}
+	isCover := isQueryTrue(r.URL.Query().Get("cover"))
+
+	targetURL, optJSON := legado.SplitURLAndOption(rawAssetURL)
+	if strings.TrimSpace(targetURL) == "" {
+		writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的图片 url 参数"})
 		return
 	}
 
 	headers := map[string]string{
-		"User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+		"User-Agent": legado.DefaultUserAgent,
 		"Referer":    managed.Source.BookSourceURL,
 	}
+	// 合并书源静态 header、已保存 loginHeader 与图片 URL 选项内的自定义 headers（后者优先级最高）
+	for k, v := range parseSourceStaticHeaders(managed.Source.Header) {
+		headers[k] = v
+	}
 	snap := s.Store.GetSourceState(managed.ID)
-	jar := legado.NewMemoryCookieJar(snap.Cookies)
-	if ck := jar.GetCookie(assetURL); ck != "" {
-		headers["Cookie"] = ck
+	if loginHdrRec, ok := snap.KV["loginHeader_"+managed.Source.BookSourceURL]; ok {
+		for k, v := range parseSourceStaticHeaders(loginHdrRec.Value) {
+			headers[k] = v
+		}
+	}
+	for k, v := range legado.ParseURLOptionHeaders(optJSON) {
+		headers[k] = v
+	}
+
+	hasCookie := false
+	for k := range headers {
+		if strings.EqualFold(k, "Cookie") {
+			hasCookie = true
+			break
+		}
+	}
+	if !hasCookie {
+		jar := legado.NewMemoryCookieJar(snap.Cookies)
+		if ck := jar.GetCookie(targetURL); ck != "" {
+			headers["Cookie"] = ck
+		}
+	}
+
+	policy := s.Runner.SSRFPolicy()
+	const maxAssetBytes int64 = 15 << 20 // 单图上限 15 MiB，避免 2C1G 内存峰值失控
+	if policy.MaxResponseBytes <= 0 || policy.MaxResponseBytes > maxAssetBytes {
+		policy.MaxResponseBytes = maxAssetBytes
 	}
 
 	resp, err := netx.Fetch(r.Context(), netx.Request{
-		URL:             assetURL,
+		URL:             targetURL,
 		Method:          http.MethodGet,
 		Headers:         headers,
 		FollowRedirects: true,
-	}, s.Runner.SSRFPolicy())
+	}, policy)
 	if err != nil {
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	if resp.Status >= 400 {
+		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": fmt.Sprintf("上游图片返回 HTTP %d", resp.Status)})
+		return
+	}
+
+	body := resp.Body
+	hasDecodeRule := (isCover && strings.TrimSpace(managed.Source.CoverDecodeJS) != "") ||
+		(!isCover && managed.Source.RuleContent != nil && strings.TrimSpace(managed.Source.RuleContent.ImageDecode) != "")
+	if hasDecodeRule {
+		res, decErr := runner.RunTask(r.Context(), s.Runner, managed, func(session *legado.JSSession) (*legado.ExecutionResult[[]byte], error) {
+			return legado.ExecImageDecode(session, nil, rawAssetURL, body, isCover)
+		})
+		if decErr != nil {
+			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": decErr.Error()})
+			return
+		}
+		body = res.Data
+	}
 
 	ct := strings.ToLower(strings.TrimSpace(resp.Headers["content-type"]))
-	if ct == "" {
-		ct = http.DetectContentType(resp.Body)
+	if hasDecodeRule || ct == "" || strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "text/plain") {
+		detected := strings.ToLower(http.DetectContentType(body))
+		if strings.HasPrefix(detected, "image/") {
+			ct = detected
+		} else if ct == "" {
+			ct = detected
+		}
 	}
 	if !strings.HasPrefix(ct, "image/") && !strings.HasPrefix(ct, "application/octet-stream") {
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上游资源非图片类型: " + ct})
@@ -1157,8 +1310,8 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.WriteHeader(resp.Status)
-	_, _ = w.Write(resp.Body)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 }
 
 func isQueryTrue(v string) bool {

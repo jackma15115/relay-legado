@@ -839,20 +839,307 @@ func extractFromSelection(sel *goquery.Selection, attr string, asList bool) any 
 
 var (
 	scriptStyleRe = regexp.MustCompile(`(?is)<(?:script|style|noscript)[^>]*>[\s\S]*?</(?:script|style|noscript)>`)
-	blockBreakRe  = regexp.MustCompile(`(?i)</?(?:p|div|br|li|h[1-6]|tr|blockquote)[^>]*>`)
+	htmlCommentRe = regexp.MustCompile(`<!--[\s\S]*?-->`)
+	blockBreakRe  = regexp.MustCompile(`(?i)</?(?:p|div|br|li|h[1-6]|tr|blockquote|section|article|hr)[^>]*>`)
 	anyTagRe      = regexp.MustCompile(`<[^>]+>`)
 	multiSpaceRe  = regexp.MustCompile(`[ \t\f\r]+`)
+	imgTokenRe    = regexp.MustCompile(`__LEGADO_IMG_(\d+)__`)
 )
 
 func normalizeWhitespace(s string) string {
 	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(strings.ReplaceAll(s, "\n", " "), " "))
 }
 
+// scanImgTagEnd 从 `<img` 起始下标开始扫描对应的结束 `>`，允许属性值内部包含 Legado JSON 选项（如 `,{"headers":{"Referer":"..."}}`）。
+func scanImgTagEnd(s string, start int) int {
+	n := len(s)
+	i := start + 4
+	for i < n {
+		ch := s[i]
+		if ch == '>' {
+			return i
+		}
+		if ch == '"' || ch == '\'' {
+			quote := ch
+			i++
+			for i < n {
+				c := s[i]
+				if c == ',' && i+1 < n && s[i+1] == '{' {
+					// 扫描平衡的 JSON 对象，允许内部出现引号与嵌套花括号
+					j := i + 1
+					depth := 0
+					inJStr := false
+					esc := false
+					for j < n {
+						jc := s[j]
+						if esc {
+							esc = false
+							j++
+							continue
+						}
+						if jc == '\\' && inJStr {
+							esc = true
+							j++
+							continue
+						}
+						if jc == '"' {
+							inJStr = !inJStr
+						} else if !inJStr {
+							if jc == '{' {
+								depth++
+							} else if jc == '}' {
+								depth--
+								if depth == 0 {
+									j++
+									break
+								}
+							}
+						}
+						j++
+					}
+					if depth == 0 {
+						i = j
+						continue
+					}
+				}
+				if c == quote {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return -1
+}
+
+// extractImgSrcFromAttrs 从 `<img ...>` 属性段中提取图片地址，优先懒加载属性并兼容 Legado `,{"headers":{...}}` 嵌套引号写法。
+func extractImgSrcFromAttrs(attrs string) string {
+	found := make(map[string]string, 4)
+	n := len(attrs)
+	i := 0
+	for i < n {
+		for i < n && (attrs[i] == ' ' || attrs[i] == '\t' || attrs[i] == '\r' || attrs[i] == '\n' || attrs[i] == '/') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		nameStart := i
+		for i < n && attrs[i] != '=' && attrs[i] != ' ' && attrs[i] != '\t' && attrs[i] != '\r' && attrs[i] != '\n' && attrs[i] != '/' {
+			i++
+		}
+		attrName := strings.ToLower(attrs[nameStart:i])
+		for i < n && (attrs[i] == ' ' || attrs[i] == '\t' || attrs[i] == '\r' || attrs[i] == '\n') {
+			i++
+		}
+		if i >= n || attrs[i] != '=' {
+			continue
+		}
+		i++ // skip '='
+		for i < n && (attrs[i] == ' ' || attrs[i] == '\t' || attrs[i] == '\r' || attrs[i] == '\n') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		var val string
+		if attrs[i] == '"' || attrs[i] == '\'' {
+			quote := attrs[i]
+			i++
+			valStart := i
+			for i < n {
+				c := attrs[i]
+				if c == ',' && i+1 < n && attrs[i+1] == '{' {
+					j := i + 1
+					depth := 0
+					inJStr := false
+					esc := false
+					for j < n {
+						jc := attrs[j]
+						if esc {
+							esc = false
+							j++
+							continue
+						}
+						if jc == '\\' && inJStr {
+							esc = true
+							j++
+							continue
+						}
+						if jc == '"' {
+							inJStr = !inJStr
+						} else if !inJStr {
+							if jc == '{' {
+								depth++
+							} else if jc == '}' {
+								depth--
+								if depth == 0 {
+									j++
+									break
+								}
+							}
+						}
+						j++
+					}
+					if depth == 0 {
+						i = j
+						continue
+					}
+				}
+				if c == quote {
+					val = attrs[valStart:i]
+					i++
+					break
+				}
+				i++
+			}
+			if val == "" && i == n && valStart < n {
+				val = attrs[valStart:n]
+			}
+		} else {
+			valStart := i
+			for i < n && attrs[i] != ' ' && attrs[i] != '\t' && attrs[i] != '\r' && attrs[i] != '\n' && attrs[i] != '>' {
+				i++
+			}
+			val = attrs[valStart:i]
+		}
+		val = strings.TrimSpace(html.UnescapeString(val))
+		if attrName != "" && val != "" {
+			if _, exists := found[attrName]; !exists {
+				found[attrName] = val
+			}
+		}
+	}
+
+	for _, key := range []string{"data-original", "data-src", "data-lazy-src", "src"} {
+		if v := found[key]; v != "" {
+			low := strings.ToLower(v)
+			if strings.HasPrefix(low, "javascript:") {
+				continue
+			}
+			// 懒加载属性优先；若 src 指向占位图则继续跳过
+			if key != "src" && strings.HasPrefix(low, "data:image/gif") {
+				continue
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+func replaceImgTags(s string, replacer func(attrs string) string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	pos := 0
+	for pos < n {
+		idx := strings.IndexByte(s[pos:], '<')
+		if idx < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		tagStart := pos + idx
+		if tagStart+4 <= n && strings.EqualFold(s[tagStart:tagStart+4], "<img") &&
+			(tagStart+4 == n || s[tagStart+4] == ' ' || s[tagStart+4] == '\t' || s[tagStart+4] == '\r' || s[tagStart+4] == '\n' || s[tagStart+4] == '/' || s[tagStart+4] == '>') {
+			end := scanImgTagEnd(s, tagStart)
+			if end > tagStart {
+				b.WriteString(s[pos:tagStart])
+				attrs := s[tagStart+4 : end]
+				if strings.HasSuffix(attrs, "/") {
+					attrs = attrs[:len(attrs)-1]
+				}
+				b.WriteString(replacer(attrs))
+				pos = end + 1
+				continue
+			}
+		}
+		b.WriteString(s[pos : tagStart+1])
+		pos = tagStart + 1
+	}
+	return b.String()
+}
+
+// FormatHTMLKeepImg 对齐 Legado HtmlFormatter.formatKeepImg：保留并补全 `<img src="...">`（含 `,{"headers":{...}}`），清除其余 HTML 标签。
+func FormatHTMLKeepImg(raw, baseURL string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "<") {
+		return cleanParagraphLines(html.UnescapeString(raw))
+	}
+	s := htmlCommentRe.ReplaceAllString(raw, "")
+	s = scriptStyleRe.ReplaceAllString(s, "")
+
+	var imgs []string
+	s = replaceImgTags(s, func(attrs string) string {
+		rawSrc := extractImgSrcFromAttrs(attrs)
+		if rawSrc == "" {
+			return ""
+		}
+		urlPart, optJSON := splitURLAndOption(rawSrc)
+		absURL := resolveAbsoluteURL(urlPart, baseURL)
+		if absURL == "" {
+			return ""
+		}
+		fullSrc := absURL
+		if optJSON != "" {
+			fullSrc = absURL + "," + optJSON
+		}
+		token := fmt.Sprintf("\n__LEGADO_IMG_%d__\n", len(imgs))
+		imgs = append(imgs, `<img src="`+fullSrc+`">`)
+		return token
+	})
+
+	s = blockBreakRe.ReplaceAllString(s, "\n")
+	s = anyTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+
+	if len(imgs) > 0 {
+		s = imgTokenRe.ReplaceAllStringFunc(s, func(tok string) string {
+			m := imgTokenRe.FindStringSubmatch(tok)
+			if len(m) < 2 {
+				return ""
+			}
+			idx, err := strconv.Atoi(m[1])
+			if err != nil || idx < 0 || idx >= len(imgs) {
+				return ""
+			}
+			return imgs[idx]
+		})
+	}
+	return cleanParagraphLines(s)
+}
+
+// RewriteContentImgSrc 重写正文中每个 `<img src="...">` 的地址（跳过 data: URL）。
+func RewriteContentImgSrc(content string, rewrite func(rawSrc string) string) string {
+	if content == "" || !strings.Contains(strings.ToLower(content), "<img") {
+		return content
+	}
+	return replaceImgTags(content, func(attrs string) string {
+		rawSrc := extractImgSrcFromAttrs(attrs)
+		if rawSrc == "" {
+			return ""
+		}
+		if strings.HasPrefix(strings.ToLower(rawSrc), "data:") {
+			return `<img src="` + rawSrc + `">`
+		}
+		next := strings.TrimSpace(rewrite(rawSrc))
+		if next == "" {
+			return `<img src="` + rawSrc + `">`
+		}
+		return `<img src="` + next + `">`
+	})
+}
+
 func formatHTMLToText(raw string) string {
 	if !strings.Contains(raw, "<") {
 		return cleanParagraphLines(html.UnescapeString(raw))
 	}
-	s := scriptStyleRe.ReplaceAllString(raw, "")
+	s := htmlCommentRe.ReplaceAllString(raw, "")
+	s = scriptStyleRe.ReplaceAllString(s, "")
 	s = blockBreakRe.ReplaceAllString(s, "\n")
 	s = anyTagRe.ReplaceAllString(s, "")
 	s = html.UnescapeString(s)
