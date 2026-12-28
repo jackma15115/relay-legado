@@ -480,12 +480,18 @@ func (s *Server) buildCoverProxyURL(base, sourceID, coverURL string) string {
 func (s *Server) mapBookItems(base string, managed store.ManagedSource, raw []legado.SearchBook) []BookItem {
 	items := make([]BookItem, 0, len(raw))
 	for _, b := range raw {
+		bookType := b.Type
+		if managed.DisplayType != nil {
+			bookType = managed.PublicBookType()
+		} else if bookType == 0 {
+			bookType = managed.PublicBookType()
+		}
 		ctx := legado.BookContext{
 			BookURL:            b.BookURL,
 			TocURL:             b.TocURL,
 			Origin:             b.Origin,
 			OriginName:         b.OriginName,
-			Type:               b.Type,
+			Type:               bookType,
 			Name:               b.Name,
 			Author:             b.Author,
 			Kind:               b.Kind,
@@ -501,7 +507,7 @@ func (s *Server) mapBookItems(base string, managed store.ManagedSource, raw []le
 			SourceID:      managed.ID,
 			SourceName:    managed.PublicName(),
 			Ref:           ref,
-			Type:          b.Type,
+			Type:          bookType,
 			BookURL:       b.BookURL,
 			BookAPIURL:    s.buildBookAPIURL(base, managed.ID, ref, b.BookURL),
 			Name:          b.Name,
@@ -530,7 +536,7 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 			"id":         m.ID,
 			"name":       m.PublicName(),
 			"group":      m.PublicGroup(),
-			"type":       m.Source.BookSourceType,
+			"type":       m.PublicType(),
 			"hasSearch":  strings.TrimSpace(m.Source.SearchURL) != "" || m.Source.IsJSBookSource(),
 			"hasExplore": hasExplore,
 			"isJsSource": m.Source.IsJSBookSource(),
@@ -933,7 +939,7 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 			BookURL:    rawURL,
 			Origin:     managed.Source.BookSourceURL,
 			OriginName: managed.Source.BookSourceName,
-			Type:       managed.Source.BookType(),
+			Type:       managed.PublicBookType(),
 			Variable:   make(map[string]string),
 		}
 	} else {
@@ -985,11 +991,17 @@ func (s *Server) handleBook(w http.ResponseWriter, r *http.Request) {
 	if tocURL == "" {
 		tocURL = updated.BookURL
 	}
+	detailType := updated.Type
+	if managed.DisplayType != nil {
+		detailType = managed.PublicBookType()
+	} else if detailType == 0 {
+		detailType = managed.PublicBookType()
+	}
 	detail := BookDetail{
 		SourceID:      managed.ID,
 		SourceName:    managed.PublicName(),
 		Ref:           ref,
-		Type:          updated.Type,
+		Type:          detailType,
 		BookURL:       updated.BookURL,
 		TocURL:        tocURL,
 		TocAPIURL:     s.buildTocAPIURL(base, managed.ID, ref, tocURL),
@@ -1027,7 +1039,7 @@ func (s *Server) handleToc(w http.ResponseWriter, r *http.Request) {
 			TocURL:     rawURL,
 			Origin:     managed.Source.BookSourceURL,
 			OriginName: managed.Source.BookSourceName,
-			Type:       managed.Source.BookType(),
+			Type:       managed.PublicBookType(),
 			Variable:   make(map[string]string),
 		}
 		ref = s.Store.Contexts.PutBook(managed.ID, book)
@@ -1127,7 +1139,7 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 			BookURL:    chapter.BookURL,
 			Origin:     managed.Source.BookSourceURL,
 			OriginName: managed.Source.BookSourceName,
-			Type:       managed.Source.BookType(),
+			Type:       managed.PublicBookType(),
 			Variable:   make(map[string]string),
 		}
 	}
@@ -1363,6 +1375,7 @@ func (s *Server) handleLegadoSource(w http.ResponseWriter, r *http.Request) {
 			Enabled:      m.Enabled,
 			DisplayName:  dn,
 			DisplayGroup: dg,
+			DisplayType:  m.DisplayType,
 		})
 		if strings.TrimSpace(m.Source.ExploreURL) != "" {
 			if kinds, err := s.getExploreKindsCached(r.Context(), m); err == nil && len(kinds) > 0 {

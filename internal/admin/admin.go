@@ -381,13 +381,23 @@ func (h *Handler) apiOverview(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) formatManagedSource(m store.ManagedSource) map[string]any {
 	src := m.Source
+	authOwnerName := ""
+	if m.AuthSourceID != nil && strings.TrimSpace(*m.AuthSourceID) != "" {
+		if owner, ok := h.store.GetSource(strings.TrimSpace(*m.AuthSourceID)); ok {
+			authOwnerName = owner.PublicName()
+		}
+	}
 	return map[string]any{
 		"id":              m.ID,
 		"enabled":         m.Enabled,
 		"displayName":     m.DisplayName,
 		"displayGroup":    m.DisplayGroup,
+		"displayType":     m.DisplayType,
+		"authSourceId":    m.AuthSourceID,
+		"authSourceName":  authOwnerName,
 		"publicName":      m.PublicName(),
 		"publicGroup":     m.PublicGroup(),
+		"publicType":      m.PublicType(),
 		"minIntervalMs":   m.MinIntervalMS,
 		"deviceId":        m.DeviceID,
 		"createdAt":       m.CreatedAt,
@@ -512,6 +522,10 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 			ClearDisplayName  bool               `json:"clearDisplayName"`
 			DisplayGroup      *string            `json:"displayGroup"`
 			ClearDisplayGroup bool               `json:"clearDisplayGroup"`
+			DisplayType       *int               `json:"displayType"`
+			ClearDisplayType  bool               `json:"clearDisplayType"`
+			AuthSourceID      *string            `json:"authSourceId"`
+			ClearAuthSource   bool               `json:"clearAuthSource"`
 			MinIntervalMS     *int64             `json:"minIntervalMs"`
 			ClearInterval     bool               `json:"clearInterval"`
 			DeviceID          *string            `json:"deviceId"`
@@ -528,6 +542,10 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 			ClearDisplayName:  patch.ClearDisplayName,
 			DisplayGroup:      patch.DisplayGroup,
 			ClearDisplayGroup: patch.ClearDisplayGroup,
+			DisplayType:       patch.DisplayType,
+			ClearDisplayType:  patch.ClearDisplayType,
+			AuthSourceID:      patch.AuthSourceID,
+			ClearAuthSource:   patch.ClearAuthSource,
 			MinIntervalMS:     patch.MinIntervalMS,
 			ClearInterval:     patch.ClearInterval,
 			DeviceID:          patch.DeviceID,
@@ -539,11 +557,64 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 			return
 		}
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrInvalidSourceConfig) {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		h.stats.Log("source", "更新书源配置: "+updated.Source.BookSourceName)
+		h.stats.Log("source", "更新书源配置: "+updated.PublicName())
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source": h.formatManagedSource(updated)})
+
+	case action == "clone" && r.Method == http.MethodPost:
+		var body struct {
+			DisplayName  string `json:"displayName"`
+			DisplayGroup string `json:"displayGroup"`
+			DisplayType  *int   `json:"displayType"`
+			ShareAuth    *bool  `json:"shareAuth"`
+			CopyState    *bool  `json:"copyState"`
+			Enabled      *bool  `json:"enabled"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		shareAuth := false
+		copyState := false
+		switch {
+		case body.ShareAuth != nil:
+			shareAuth = *body.ShareAuth
+			if !shareAuth && body.CopyState != nil {
+				copyState = *body.CopyState
+			}
+		case body.CopyState != nil:
+			copyState = *body.CopyState
+		default:
+			shareAuth = true
+		}
+		cloned, found, err := h.store.CloneSource(id, store.CloneSourceOptions{
+			DisplayName:  body.DisplayName,
+			DisplayGroup: body.DisplayGroup,
+			DisplayType:  body.DisplayType,
+			ShareAuth:    shareAuth,
+			CopyState:    copyState,
+			Enabled:      body.Enabled,
+		})
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "书源不存在"})
+			return
+		}
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrInvalidSourceConfig) {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		h.stats.Log("source", fmt.Sprintf("克隆书源实例: %s -> %s (%s)", managed.PublicName(), cloned.PublicName(), cloned.ID))
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source": h.formatManagedSource(cloned)})
 
 	case action == "" && r.Method == http.MethodDelete:
 		_, err := h.store.DeleteSource(id)

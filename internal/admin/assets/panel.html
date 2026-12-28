@@ -536,7 +536,7 @@
       <input id="man-var" type="text" placeholder="留空不修改"/>
     </div>
     <div class="row" style="justify-content:space-between;margin-top:8px">
-      <button class="danger sm" onclick="clearSourceState()">清空该源全部登录态</button>
+      <button id="login-clear-btn" class="danger sm" onclick="clearSourceState()">清空该源全部登录态</button>
       <button class="primary sm" onclick="saveManualState()">保存手动凭据</button>
     </div>
     <div id="login-toasts" class="toast-box" style="display:none"></div>
@@ -617,6 +617,23 @@
         <label>单源设备标识覆盖（留空跟随全局）</label>
         <input id="edit-device" type="text" placeholder="跟随全局"/>
       </div>
+      <div class="field">
+        <label>下发类型覆盖（决定下游 Web 与手机 Legado 打开的阅读器形态）</label>
+        <select id="edit-display-type">
+          <option value="">沿用原书源类型</option>
+          <option value="0">0 · 文本 / 小说</option>
+          <option value="1">1 · 音频 / 听书</option>
+          <option value="2">2 · 图片 / 漫画</option>
+          <option value="3">3 · 文件下载</option>
+          <option value="4">4 · 视频</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>共享登录态与设备标识来源（防占多设备名额）</label>
+        <select id="edit-auth-source">
+          <option value="">独立维护登录态与设备标识</option>
+        </select>
+      </div>
     </div>
     <div class="field">
       <label>原始 Legado 书源 JSON</label>
@@ -625,6 +642,50 @@
     <div class="row" style="justify-content:flex-end">
       <button onclick="closeModal('modal-edit')">取消</button>
       <button class="primary" onclick="submitEditSource()">保存修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- 克隆独立实例弹窗 -->
+<div id="modal-clone" class="modal-mask">
+  <div class="modal">
+    <div class="modal-hd">
+      <h3 id="clone-title">克隆独立书源实例</h3>
+      <button class="sm" onclick="closeModal('modal-clone')">关闭</button>
+    </div>
+    <p class="hint" style="margin-top:0">克隆会创建拥有独立 <code>sourceId</code>、独立 <code>sourceVariable</code> 与独立缓存的新实例。默认与原实例<strong>实时共享同一套 Cookie / Token / DeviceID</strong>，上游只计 1 台设备，续期或重登一次全组生效。</p>
+    <div class="grid-2" style="gap:10px">
+      <div class="field">
+        <label>新实例对外显示名称</label>
+        <input id="clone-display-name" type="text" placeholder="例如：漫画源 / 小说源"/>
+      </div>
+      <div class="field">
+        <label>新实例对外分组（可选）</label>
+        <input id="clone-display-group" type="text" placeholder="留空默认 Relay"/>
+      </div>
+    </div>
+    <div class="field">
+      <label>下发类型覆盖（选「图片 / 漫画」可让 Web 与手机 Legado 自动进入漫画模式）</label>
+      <select id="clone-display-type">
+        <option value="">沿用原书源类型</option>
+        <option value="0">0 · 文本 / 小说</option>
+        <option value="1">1 · 音频 / 听书</option>
+        <option value="2">2 · 图片 / 漫画</option>
+        <option value="3">3 · 文件下载</option>
+        <option value="4">4 · 视频</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>登录态与设备标识策略</label>
+      <select id="clone-auth-mode">
+        <option value="share">实时共享原实例 Cookie / Token / DeviceID（推荐：不占额外设备名额，仅独立 sourceVariable）</option>
+        <option value="copy">复制一份独立登录态（克隆后各自独立，适合独立多账号）</option>
+        <option value="blank">全新空白状态（不共享也不复制）</option>
+      </select>
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button onclick="closeModal('modal-clone')">取消</button>
+      <button class="primary" onclick="submitCloneSource()">创建独立实例</button>
     </div>
   </div>
 </div>
@@ -745,6 +806,16 @@ function formatUptime(sec) {
   return Math.floor(sec / 3600) + ' 小时 ' + Math.floor((sec % 3600) / 60) + ' 分';
 }
 
+function sourceTypeLabel(t) {
+  switch (Number(t)) {
+    case 1: return '听书';
+    case 2: return '漫画';
+    case 3: return '文件';
+    case 4: return '视频';
+    default: return '文本';
+  }
+}
+
 function renderSources() {
   const kw = (document.getElementById('src-search').value || '').trim().toLowerCase();
   const flt = document.getElementById('src-filter').value;
@@ -763,7 +834,10 @@ function renderSources() {
   }
 
   tbody.innerHTML = list.map(item => {
-    const caps = [];
+    const pubType = item.publicType != null ? item.publicType : (item.bookSourceType || 0);
+    const typePillCls = pubType === 2 ? 'pill ok' : 'pill off';
+    const typeLabel = sourceTypeLabel(pubType) + (item.displayType != null ? '·覆盖' : '');
+    const caps = ['<span class="' + typePillCls + '">' + esc(typeLabel) + '</span>'];
     if (item.hasSearch) caps.push('<span class="pill">搜索</span>');
     if (item.hasExplore) caps.push('<span class="pill">发现</span>');
     if (item.isJsSource) caps.push('<span class="pill warn">JS源</span>');
@@ -773,11 +847,14 @@ function renderSources() {
     if (st.hasLoginHeader) credInfo.push('Header');
     if (st.hasUserInfo) credInfo.push('已登录');
     const credText = credInfo.length ? credInfo.join(' · ') : '无状态';
+    const sharedAuthHint = item.authSourceId
+      ? '<div style="font-size:11px;color:#93c5fd;margin-top:2px">共享登录态 ← ' + esc(item.authSourceName || item.authSourceId) + '</div>'
+      : '';
     const intervalText = item.minIntervalMs != null ? (item.minIntervalMs + ' ms') : '全局默认';
     const shownName = item.displayName || item.bookSourceName;
     const shownGroup = item.displayGroup || (item.displayName ? 'Relay' : item.bookSourceGroup);
     const aliasHint = item.displayName
-      ? '<div class="muted" style="font-size:12px">已自定义对外名（原源名：' + esc(item.bookSourceName) + '）</div>'
+      ? '<div class="muted" style="font-size:12px">已自定义对外名（原源名：' + esc(item.bookSourceName) + ' · ID: ' + esc(item.id) + '）</div>'
       : '';
     return '<tr>' +
       '<td><div><strong>' + esc(shownName) + '</strong> ' +
@@ -786,12 +863,13 @@ function renderSources() {
       '</div>' + aliasHint + '<div class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(item.bookSourceUrl) + '</div></td>' +
       '<td><div class="row" style="gap:5px">' + (caps.join('') || '<span class="muted">-</span>') + '</div></td>' +
       '<td><div>' + (item.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill off">停用</span>') + '</div>' +
-        '<div class="muted" style="font-size:12px;margin-top:3px">' + esc(credText) + '</div></td>' +
+        '<div class="muted" style="font-size:12px;margin-top:3px">' + esc(credText) + '</div>' + sharedAuthHint + '</td>' +
       '<td class="mono">' + esc(intervalText) + '</td>' +
       '<td><div class="row" style="gap:6px">' +
         '<button class="sm" onclick="toggleSource(\'' + esc(item.id) + '\',' + (!item.enabled) + ')">' + (item.enabled ? '停用' : '启用') + '</button>' +
         '<button class="sm" onclick="openLoginModal(\'' + esc(item.id) + '\')">登录/凭据</button>' +
         '<button class="sm" onclick="openDebugModal(\'' + esc(item.id) + '\')">联调</button>' +
+        '<button class="sm" onclick="openCloneModal(\'' + esc(item.id) + '\')">克隆</button>' +
         '<button class="sm" onclick="openEditModal(\'' + esc(item.id) + '\')">编辑</button>' +
         '<button class="sm danger" onclick="deleteSource(\'' + esc(item.id) + '\')">删除</button>' +
       '</div></td>' +
@@ -868,11 +946,18 @@ function openLoginModal(id) {
   const item = STATE.sources.find(s => s.id === id);
   if (!item) return;
   STATE.activeSourceId = id;
-  document.getElementById('login-title').textContent = '登录与状态 · ' + item.bookSourceName;
+  document.getElementById('login-title').textContent = '登录与状态 · ' + (item.displayName || item.bookSourceName);
   const st = item.state || {};
+  const sharedNote = item.authSourceId
+    ? '（Cookie / LoginHeader / DeviceID 与「' + (item.authSourceName || item.authSourceId) + '」实时共享，仅 sourceVariable 本实例独立）'
+    : '';
   document.getElementById('login-state-bar').textContent =
     '当前状态：Cookie 域 ' + (st.cookieDomains && st.cookieDomains.length ? st.cookieDomains.join(', ') : '无') +
-    ' · KV 条目 ' + (st.kvCount || 0) + ' · LoginHeader: ' + (st.hasLoginHeader ? '已配置' : '无');
+    ' · KV 条目 ' + (st.kvCount || 0) + ' · LoginHeader: ' + (st.hasLoginHeader ? '已配置' : '无') + sharedNote;
+  const clrBtn = document.getElementById('login-clear-btn');
+  if (clrBtn) {
+    clrBtn.textContent = item.authSourceId ? '仅重置本实例变量' : '清空该源全部登录态';
+  }
   document.getElementById('man-ck-dom').value = '';
   document.getElementById('man-ck-val').value = '';
   document.getElementById('man-login-hdr').value = '';
@@ -1166,6 +1251,44 @@ async function runSourceDebug() {
   }
 }
 
+function openCloneModal(id) {
+  const item = STATE.sources.find(s => s.id === id);
+  if (!item) return;
+  STATE.activeSourceId = id;
+  const baseName = item.displayName || item.bookSourceName;
+  document.getElementById('clone-title').textContent = '克隆独立实例 · ' + baseName;
+  document.getElementById('clone-display-name').value = baseName + ' (副本)';
+  document.getElementById('clone-display-group').value = item.displayGroup || '';
+  document.getElementById('clone-display-type').value = item.displayType != null ? String(item.displayType) : '';
+  document.getElementById('clone-auth-mode').value = 'share';
+  openModal('modal-clone');
+}
+
+async function submitCloneSource() {
+  const dn = document.getElementById('clone-display-name').value.trim();
+  const dg = document.getElementById('clone-display-group').value.trim();
+  const dtStr = document.getElementById('clone-display-type').value;
+  const authMode = document.getElementById('clone-auth-mode').value;
+  const payload = {
+    displayName: dn,
+    displayGroup: dg,
+    shareAuth: authMode === 'share',
+    copyState: authMode === 'copy'
+  };
+  if (dtStr !== '') payload.displayType = parseInt(dtStr, 10);
+  try {
+    const res = await api('/admin/api/sources/' + encodeURIComponent(STATE.activeSourceId) + '/clone', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const created = res.source || {};
+    toast('已创建独立实例：' + (created.publicName || created.id || '成功'));
+    closeModal('modal-clone');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
 function openEditModal(id) {
   const item = STATE.sources.find(s => s.id === id);
   if (!item) return;
@@ -1173,6 +1296,12 @@ function openEditModal(id) {
   document.getElementById('edit-title').textContent = '编辑书源 · ' + (item.displayName || item.bookSourceName);
   document.getElementById('edit-display-name').value = item.displayName || '';
   document.getElementById('edit-display-group').value = item.displayGroup || '';
+  document.getElementById('edit-display-type').value = item.displayType != null ? String(item.displayType) : '';
+  const authSel = document.getElementById('edit-auth-source');
+  const candidates = STATE.sources.filter(s => s.id !== id && !s.authSourceId);
+  authSel.innerHTML = '<option value="">独立维护登录态与设备标识</option>' +
+    candidates.map(s => '<option value="' + esc(s.id) + '">共享 ← ' + esc(s.publicName || s.bookSourceName) + ' (' + esc(s.id) + ')</option>').join('');
+  authSel.value = item.authSourceId || '';
   document.getElementById('edit-interval').value = item.minIntervalMs != null ? item.minIntervalMs : '';
   document.getElementById('edit-device').value = item.deviceId || '';
   document.getElementById('edit-json').value = JSON.stringify(item.source || {}, null, 2);
@@ -1188,17 +1317,23 @@ async function submitEditSource() {
   }
   const dnStr = document.getElementById('edit-display-name').value.trim();
   const dgStr = document.getElementById('edit-display-group').value.trim();
+  const dtStr = document.getElementById('edit-display-type').value;
+  const authStr = document.getElementById('edit-auth-source').value.trim();
   const intStr = document.getElementById('edit-interval').value.trim();
   const devStr = document.getElementById('edit-device').value.trim();
   const payload = {
     source: parsedSource,
     clearDisplayName: dnStr === '',
     clearDisplayGroup: dgStr === '',
+    clearDisplayType: dtStr === '',
+    clearAuthSource: authStr === '',
     clearInterval: intStr === '',
     clearDevice: devStr === ''
   };
   if (dnStr !== '') payload.displayName = dnStr;
   if (dgStr !== '') payload.displayGroup = dgStr;
+  if (dtStr !== '') payload.displayType = parseInt(dtStr, 10);
+  if (authStr !== '') payload.authSourceId = authStr;
   if (intStr !== '') payload.minIntervalMs = parseInt(intStr, 10);
   if (devStr !== '') payload.deviceId = devStr;
   try {

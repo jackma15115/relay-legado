@@ -12,6 +12,7 @@ type ThinSourceInput struct {
 	Enabled      bool
 	DisplayName  string
 	DisplayGroup string
+	DisplayType  *int
 }
 
 type ThinSourceOptions struct {
@@ -120,16 +121,24 @@ func buildThinBookSource(in ThinSourceInput, opts ThinSourceOptions) BookSource 
 		BookURL:     "$.bookApiUrl",
 	}
 
+	publicType := src.BookSourceType
+	if in.DisplayType != nil && *in.DisplayType >= BookSourceTypeText && *in.DisplayType <= BookSourceTypeVideo {
+		publicType = *in.DisplayType
+	}
+
 	imageStyle := ""
 	if src.RuleContent != nil {
 		imageStyle = strings.TrimSpace(src.RuleContent.ImageStyle)
+	}
+	if publicType == BookSourceTypeImage && imageStyle == "" {
+		imageStyle = "FULL"
 	}
 
 	out := BookSource{
 		BookSourceURL:     base + "/api/v1/s/" + url.PathEscape(id),
 		BookSourceName:    sourceName,
 		BookSourceGroup:   sourceGroup,
-		BookSourceType:    src.BookSourceType,
+		BookSourceType:    publicType,
 		BookSourceComment: "由 BookSource Relay 自动生成的零 JS 薄书源（sourceId=" + id + "）。上游脚本、登录会话与限流均在服务端统一托管。",
 		Enabled:           &enabledTrue,
 		EnabledExplore:    &exploreEnabled,

@@ -1739,3 +1739,298 @@ func TestComicKeepImgSignedAssetProxyAndImageDecode(t *testing.T) {
 		t.Fatalf("expected 401 on tampered sig, got %d", tamperedRes.StatusCode)
 	}
 }
+
+func TestCloneSourceIsolationAndDisplayTypeOverride(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "sid=shared-session" {
+			http.Error(w, "missing session cookie: "+r.Header.Get("Cookie"), http.StatusUnauthorized)
+			return
+		}
+		mode := r.URL.Query().Get("mode")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			if mode == "comic" {
+				_, _ = w.Write([]byte(`{"list":[{"name":"星海漫画","author":"画师甲","bookUrl":"/book/comic1"}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"list":[{"name":"星海小说","author":"作家乙","bookUrl":"/book/novel1"}]}`))
+			}
+		case "/book/comic1":
+			_, _ = w.Write([]byte(`{"name":"星海漫画","author":"画师甲","tocUrl":"/toc/comic1"}`))
+		case "/book/novel1":
+			_, _ = w.Write([]byte(`{"name":"星海小说","author":"作家乙","tocUrl":"/toc/novel1"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	ts, _ := newTestRelayServer(t, dataDir, 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	// 1. 导入一个综合源（原类型 0），根据 source.getVariable() 决定搜索模式
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "综合上游源",
+		"bookSourceType": legado.BookSourceTypeText,
+		"searchUrl":      upstream.URL + `/search?q={{key}}&mode={{source.getVariable() || "novel"}}`,
+		"ruleSearch": map[string]any{
+			"bookList": "$.list",
+			"name":     "$.name",
+			"author":   "$.author",
+			"bookUrl":  "$.bookUrl",
+		},
+		"ruleBookInfo": map[string]any{
+			"name":   "$.name",
+			"author": "$.author",
+			"tocUrl": "$.tocUrl",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d", impResp.StatusCode)
+	}
+	origID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 2. 给原实例写入登录 Cookie 与 sourceVariable="novel"
+	uParsed, _ := url.Parse(upstream.URL)
+	stResp, _ := adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+origID+"/state", map[string]any{
+		"cookieDomain": uParsed.Hostname(),
+		"cookieValue":  "sid=shared-session",
+		"variable":     "novel",
+	})
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch state failed: %d", stResp.StatusCode)
+	}
+
+	// 3. 克隆独立实例：复制登录态，设置对外名 "独立漫画源"、分组 "漫画"、下发类型覆盖 2（漫画）
+	cloneResp, cloneBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/"+origID+"/clone", map[string]any{
+		"displayName":  "独立漫画源",
+		"displayGroup": "漫画",
+		"displayType":  legado.BookSourceTypeImage,
+		"copyState":    true,
+	})
+	if cloneResp.StatusCode != http.StatusOK {
+		t.Fatalf("clone failed: %d %v", cloneResp.StatusCode, cloneBody)
+	}
+	cloneSrc := cloneBody["source"].(map[string]any)
+	cloneID := cloneSrc["id"].(string)
+	if cloneID == "" || cloneID == origID {
+		t.Fatalf("expected unique clone ID, got %q (orig=%q)", cloneID, origID)
+	}
+	if int(cloneSrc["publicType"].(float64)) != legado.BookSourceTypeImage {
+		t.Fatalf("expected clone publicType=2, got %v", cloneSrc["publicType"])
+	}
+
+	// 4. 仅将克隆实例的 sourceVariable 改为 "comic"；确认原实例仍保持 "novel"（完全状态隔离）
+	cstResp, _ := adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+cloneID+"/state", map[string]any{
+		"variable": "comic",
+	})
+	if cstResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch clone state failed: %d", cstResp.StatusCode)
+	}
+	origStResp, origStBody := adminJSON(t, ts.URL, cookie, http.MethodGet, "/admin/api/sources/"+origID+"/state", nil)
+	if origStResp.StatusCode != http.StatusOK {
+		t.Fatalf("get orig state failed: %d", origStResp.StatusCode)
+	}
+	if origStBody["state"].(map[string]any)["variable"] != "novel" {
+		t.Fatalf("orig variable polluted by clone: %+v", origStBody)
+	}
+
+	// 5. 验证 /api/v1/sources 与 /api/v1/legado-source 正确输出不同 type 与 imageStyle="FULL"
+	_, srcsBody := getJSON(t, ts.URL+"/api/v1/sources", nil)
+	pubList := srcsBody["data"].([]any)
+	if len(pubList) != 2 {
+		t.Fatalf("expected 2 public sources, got %d", len(pubList))
+	}
+	typeByID := map[string]int{}
+	for _, raw := range pubList {
+		m := raw.(map[string]any)
+		typeByID[m["id"].(string)] = int(m["type"].(float64))
+	}
+	if typeByID[origID] != legado.BookSourceTypeText || typeByID[cloneID] != legado.BookSourceTypeImage {
+		t.Fatalf("unexpected public source types: %+v", typeByID)
+	}
+
+	thinRes, err := http.Get(ts.URL + "/api/v1/legado-source?source=" + cloneID)
+	if err != nil {
+		t.Fatalf("fetch thin source failed: %v", err)
+	}
+	var thinArr []legado.BookSource
+	_ = json.NewDecoder(thinRes.Body).Decode(&thinArr)
+	_ = thinRes.Body.Close()
+	if len(thinArr) != 1 || thinArr[0].BookSourceType != legado.BookSourceTypeImage || thinArr[0].RuleContent == nil || thinArr[0].RuleContent.ImageStyle != "FULL" {
+		t.Fatalf("expected clone thin source type=2 with FULL imageStyle, got %+v", thinArr)
+	}
+
+	// 6. 分别搜索原实例与克隆实例：两者均复用复制后的登录 Cookie，但原实例出小说(type=8)、克隆实例出漫画(type=64)
+	osResp, osBody := getJSON(t, ts.URL+"/api/v1/search?source="+origID+"&q=星海", nil)
+	if osResp.StatusCode != http.StatusOK {
+		t.Fatalf("orig search failed: %d %v", osResp.StatusCode, osBody)
+	}
+	origBook := osBody["data"].([]any)[0].(map[string]any)
+	if origBook["name"] != "星海小说" || int(origBook["type"].(float64)) != legado.BookTypeText {
+		t.Fatalf("unexpected orig search item: %+v", origBook)
+	}
+
+	csResp, csBody := getJSON(t, ts.URL+"/api/v1/search?source="+cloneID+"&q=星海", nil)
+	if csResp.StatusCode != http.StatusOK {
+		t.Fatalf("clone search failed: %d %v", csResp.StatusCode, csBody)
+	}
+	cloneBook := csBody["data"].([]any)[0].(map[string]any)
+	if cloneBook["name"] != "星海漫画" || int(cloneBook["type"].(float64)) != legado.BookTypeImage {
+		t.Fatalf("unexpected clone search item: %+v", cloneBook)
+	}
+
+	// 验证 /api/v1/book 也透传覆盖后的 BookTypeImage (64)
+	cbResp, cbBody := getJSON(t, cloneBook["bookApiUrl"].(string), nil)
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("clone book detail failed: %d %v", cbResp.StatusCode, cbBody)
+	}
+	if int(cbBody["data"].(map[string]any)["type"].(float64)) != legado.BookTypeImage {
+		t.Fatalf("expected clone book detail type=64, got %+v", cbBody["data"])
+	}
+
+	// 7. 非法 displayType 返回 400；clearDisplayType=true 恢复原类型
+	badResp, _ := adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+cloneID, map[string]any{
+		"displayType": 99,
+	})
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid displayType, got %d", badResp.StatusCode)
+	}
+	clrResp, clrBody := adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+cloneID, map[string]any{
+		"clearDisplayType": true,
+	})
+	if clrResp.StatusCode != http.StatusOK || int(clrBody["source"].(map[string]any)["publicType"].(float64)) != legado.BookSourceTypeText {
+		t.Fatalf("expected clearDisplayType to restore 0, got %d %+v", clrResp.StatusCode, clrBody)
+	}
+}
+
+func TestCloneSourceSharedAuthLiveSyncAndSafeDelete(t *testing.T) {
+	var rotated bool
+	var lastCookieSeen, lastDeviceSeen, lastAuthSeen string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastCookieSeen = r.Header.Get("Cookie")
+		lastDeviceSeen = r.URL.Query().Get("dev")
+		lastAuthSeen = r.Header.Get("X-Session")
+		mode := r.URL.Query().Get("mode")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.URL.Query().Get("rotate") == "1" {
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "v2", Path: "/"})
+			rotated = true
+		}
+		if mode == "comic" {
+			_, _ = w.Write([]byte(`{"list":[{"name":"共享会话漫画","author":"画师","bookUrl":"/c/1"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"list":[{"name":"共享会话小说","author":"作者","bookUrl":"/n/1"}]}`))
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	ts, _ := newTestRelayServer(t, dataDir, 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "单设备限制源",
+		"bookSourceType": legado.BookSourceTypeText,
+		"searchUrl":      upstream.URL + `/search?q={{key}}&mode={{source.getVariable() || "novel"}}&dev={{java.deviceID()}}&rotate={{key == "renew" ? "1" : "0"}}`,
+		"ruleSearch": map[string]any{
+			"bookList": "$.list",
+			"name":     "$.name",
+			"author":   "$.author",
+			"bookUrl":  "$.bookUrl",
+		},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	_, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	origID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 为主实例设置固定 DeviceID、初始 Cookie 与 novel 变量
+	const pinnedDev = "11223344aabbccdd"
+	_, _ = adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+origID, map[string]any{
+		"deviceId": pinnedDev,
+	})
+	uParsed, _ := url.Parse(upstream.URL)
+	_, _ = adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+origID+"/state", map[string]any{
+		"cookieDomain": uParsed.Hostname(),
+		"cookieValue":  "sid=v1",
+		"variable":     "novel",
+	})
+
+	// 2. 以默认 shareAuth=true 克隆出漫画实例
+	cloneResp, cloneBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/"+origID+"/clone", map[string]any{
+		"displayName": "单设备漫画实例",
+		"displayType": legado.BookSourceTypeImage,
+		"shareAuth":   true,
+	})
+	if cloneResp.StatusCode != http.StatusOK {
+		t.Fatalf("shared-auth clone failed: %d %v", cloneResp.StatusCode, cloneBody)
+	}
+	cloneSrc := cloneBody["source"].(map[string]any)
+	cloneID := cloneSrc["id"].(string)
+	if cloneSrc["authSourceId"] != origID {
+		t.Fatalf("expected authSourceId=%q, got %v", origID, cloneSrc["authSourceId"])
+	}
+
+	// 将克隆实例的 sourceVariable 切为 comic；主实例仍保持 novel
+	_, _ = adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+cloneID+"/state", map[string]any{
+		"variable": "comic",
+	})
+
+	// 3. 在主实例触发 Set-Cookie 轮换（sid=v1 -> sid=v2）
+	r1, _ := getJSON(t, ts.URL+"/api/v1/search?source="+origID+"&q=renew", nil)
+	if r1.StatusCode != http.StatusOK || !rotated {
+		t.Fatalf("expected orig renew request 200 + rotated, got %d rotated=%v", r1.StatusCode, rotated)
+	}
+
+	// 4. 立即用克隆漫画实例发起搜索：必须实时拿到新 Cookie sid=v2 与完全一致的 DeviceID，且返回漫画结果
+	r2, b2 := getJSON(t, ts.URL+"/api/v1/search?source="+cloneID+"&q=check", nil)
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("clone search failed: %d %v", r2.StatusCode, b2)
+	}
+	if lastCookieSeen != "sid=v2" {
+		t.Fatalf("expected clone to live-share rotated cookie sid=v2, got %q", lastCookieSeen)
+	}
+	if lastDeviceSeen != pinnedDev {
+		t.Fatalf("expected clone to share primary deviceId %q, got %q", pinnedDev, lastDeviceSeen)
+	}
+	if b2["data"].([]any)[0].(map[string]any)["name"] != "共享会话漫画" {
+		t.Fatalf("expected comic result from clone, got %+v", b2)
+	}
+
+	// 5. 通过克隆实例更新 loginHeader，验证主实例立即同步看到
+	_, _ = adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+cloneID+"/state", map[string]any{
+		"loginHeader": `{"X-Session":"tok-999"}`,
+	})
+	r3, b3 := getJSON(t, ts.URL+"/api/v1/search?source="+origID+"&q=after-hdr", nil)
+	if r3.StatusCode != http.StatusOK || lastAuthSeen != "tok-999" {
+		t.Fatalf("expected primary to see loginHeader updated via clone, status=%d X-Session=%q", r3.StatusCode, lastAuthSeen)
+	}
+	if b3["data"].([]any)[0].(map[string]any)["name"] != "共享会话小说" {
+		t.Fatalf("expected primary to stay in novel mode, got %+v", b3)
+	}
+
+	// 6. 删除原主实例：克隆实例必须自动继承共享 Cookie、loginHeader 与 DeviceID，无缝继续工作
+	delResp, _ := adminJSON(t, ts.URL, cookie, http.MethodDelete, "/admin/api/sources/"+origID, nil)
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete orig failed: %d", delResp.StatusCode)
+	}
+	getCloneResp, getCloneBody := adminJSON(t, ts.URL, cookie, http.MethodGet, "/admin/api/sources/"+cloneID, nil)
+	if getCloneResp.StatusCode != http.StatusOK {
+		t.Fatalf("get surviving clone failed: %d", getCloneResp.StatusCode)
+	}
+	if getCloneBody["source"].(map[string]any)["authSourceId"] != nil {
+		t.Fatalf("expected surviving clone authSourceId cleared after promotion, got %v", getCloneBody["source"].(map[string]any)["authSourceId"])
+	}
+	r4, b4 := getJSON(t, ts.URL+"/api/v1/search?source="+cloneID+"&q=after-del", nil)
+	if r4.StatusCode != http.StatusOK || lastCookieSeen != "sid=v2" || lastAuthSeen != "tok-999" || lastDeviceSeen != pinnedDev {
+		t.Fatalf("surviving clone lost inherited auth after orig delete: status=%d ck=%q auth=%q dev=%q", r4.StatusCode, lastCookieSeen, lastAuthSeen, lastDeviceSeen)
+	}
+	if b4["data"].([]any)[0].(map[string]any)["name"] != "共享会话漫画" {
+		t.Fatalf("surviving clone lost its own comic variable: %+v", b4)
+	}
+}

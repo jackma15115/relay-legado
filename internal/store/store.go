@@ -2,10 +2,13 @@ package store
 
 import (
 	"container/list"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,16 +21,40 @@ import (
 	"github.com/jackma15115/relay-legado/internal/legado"
 )
 
+// ErrInvalidSourceConfig 表示管理后台提交的书源元数据参数不合法（如非法的下发类型枚举）。
+var ErrInvalidSourceConfig = errors.New("invalid source config")
+
 type ManagedSource struct {
 	ID            string            `json:"id"`
 	Source        legado.BookSource `json:"source"`
 	Enabled       bool              `json:"enabled"`
 	DisplayName   *string           `json:"displayName,omitempty"`
 	DisplayGroup  *string           `json:"displayGroup,omitempty"`
+	DisplayType   *int              `json:"displayType,omitempty"`
+	AuthSourceID  *string           `json:"authSourceId,omitempty"`
 	MinIntervalMS *int64            `json:"minIntervalMs,omitempty"`
 	DeviceID      *string           `json:"deviceId,omitempty"`
 	CreatedAt     int64             `json:"createdAt"`
 	UpdatedAt     int64             `json:"updatedAt"`
+}
+
+func isInstanceLocalKVKey(k string) bool {
+	return strings.HasPrefix(k, "sourceVariable_")
+}
+
+func isValidBookSourceType(t int) bool {
+	return t >= legado.BookSourceTypeText && t <= legado.BookSourceTypeVideo
+}
+
+func (m ManagedSource) PublicType() int {
+	if m.DisplayType != nil && isValidBookSourceType(*m.DisplayType) {
+		return *m.DisplayType
+	}
+	return m.Source.BookSourceType
+}
+
+func (m ManagedSource) PublicBookType() int {
+	return legado.BookTypeFromSourceType(m.PublicType())
 }
 
 func (m ManagedSource) PublicName() string {
@@ -57,11 +84,24 @@ type SourceMetaPatch struct {
 	ClearDisplayName  bool
 	DisplayGroup      *string
 	ClearDisplayGroup bool
+	DisplayType       *int
+	ClearDisplayType  bool
+	AuthSourceID      *string
+	ClearAuthSource   bool
 	MinIntervalMS     *int64
 	ClearInterval     bool
 	DeviceID          *string
 	ClearDevice       bool
 	RawSource         *legado.BookSource
+}
+
+type CloneSourceOptions struct {
+	DisplayName  string
+	DisplayGroup string
+	DisplayType  *int
+	ShareAuth    bool
+	CopyState    bool
+	Enabled      *bool
 }
 
 type SourceStateSnapshot struct {
@@ -522,7 +562,14 @@ func (s *Store) ListSources() []ManagedSource {
 		if out[i].Source.CustomOrder != out[j].Source.CustomOrder {
 			return out[i].Source.CustomOrder < out[j].Source.CustomOrder
 		}
-		return out[i].Source.BookSourceName < out[j].Source.BookSourceName
+		ni, nj := out[i].PublicName(), out[j].PublicName()
+		if ni != nj {
+			return ni < nj
+		}
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
 	})
 	return out
 }
@@ -620,6 +667,42 @@ func (s *Store) UpdateSourceMeta(id string, p SourceMetaPatch) (ManagedSource, b
 			cur.DisplayGroup = &t
 		}
 	}
+	if p.ClearDisplayType {
+		cur.DisplayType = nil
+	} else if p.DisplayType != nil {
+		if !isValidBookSourceType(*p.DisplayType) {
+			return ManagedSource{}, true, fmt.Errorf("%w: 下发类型覆盖值必须为 0~4 之间的整数", ErrInvalidSourceConfig)
+		}
+		v := *p.DisplayType
+		cur.DisplayType = &v
+	}
+	if p.ClearAuthSource {
+		cur.AuthSourceID = nil
+	} else if p.AuthSourceID != nil {
+		target := strings.TrimSpace(*p.AuthSourceID)
+		if target == "" {
+			cur.AuthSourceID = nil
+		} else {
+			if target == id {
+				return ManagedSource{}, true, fmt.Errorf("%w: 不能将书源自身设为共享登录态来源", ErrInvalidSourceConfig)
+			}
+			if _, exists := s.sources[target]; !exists {
+				return ManagedSource{}, true, fmt.Errorf("%w: 指定的共享登录态来源不存在", ErrInvalidSourceConfig)
+			}
+			// 防止链式/循环共享：若其他实例正依赖当前实例，不允许再指向第三者
+			for otherID, other := range s.sources {
+				if otherID != id && other.AuthSourceID != nil && strings.TrimSpace(*other.AuthSourceID) == id {
+					return ManagedSource{}, true, fmt.Errorf("%w: 当前书源正被其他克隆实例共享登录态，无法再指向其他来源", ErrInvalidSourceConfig)
+				}
+			}
+			// 扁平化解析到主登录态源，避免多级链
+			ownerID := s.resolveAuthOwnerIDLocked(target)
+			if ownerID == id {
+				return ManagedSource{}, true, fmt.Errorf("%w: 共享登录态来源存在循环引用", ErrInvalidSourceConfig)
+			}
+			cur.AuthSourceID = &ownerID
+		}
+	}
 	if p.ClearInterval {
 		cur.MinIntervalMS = nil
 	} else if p.MinIntervalMS != nil {
@@ -648,12 +731,236 @@ func (s *Store) UpdateSourceMeta(id string, p SourceMetaPatch) (ManagedSource, b
 	return *cur, true, nil
 }
 
+func deepCloneBookSource(src legado.BookSource) (legado.BookSource, error) {
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return legado.BookSource{}, err
+	}
+	var cp legado.BookSource
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return legado.BookSource{}, err
+	}
+	return cp, nil
+}
+
+func (s *Store) generateUniqueSourceIDLocked() string {
+	for i := 0; i < 16; i++ {
+		var b [6]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			id := "s_" + hex.EncodeToString(b[:])
+			if _, exists := s.sources[id]; !exists {
+				return id
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d-%d", time.Now().UnixNano(), len(s.sources))))
+	return "s_" + hex.EncodeToString(sum[:])[:12]
+}
+
+// CloneSource 将已有书源克隆为完全独立的托管实例（独立 sourceId、变量、Cookie 与缓存空间）。
+func (s *Store) CloneSource(sourceID string, opts CloneSourceOptions) (ManagedSource, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	orig, ok := s.sources[sourceID]
+	if !ok {
+		return ManagedSource{}, false, nil
+	}
+	if opts.DisplayType != nil && !isValidBookSourceType(*opts.DisplayType) {
+		return ManagedSource{}, true, fmt.Errorf("%w: 下发类型覆盖值必须为 0~4 之间的整数", ErrInvalidSourceConfig)
+	}
+	clonedSrc, err := deepCloneBookSource(orig.Source)
+	if err != nil {
+		return ManagedSource{}, true, err
+	}
+
+	now := time.Now().UnixMilli()
+	newID := s.generateUniqueSourceIDLocked()
+	enabled := true
+	if opts.Enabled != nil {
+		enabled = *opts.Enabled
+	}
+	clonedSrc.Enabled = &enabled
+
+	dn := strings.TrimSpace(opts.DisplayName)
+	if dn == "" {
+		dn = orig.PublicName() + " (副本)"
+	}
+	cloned := &ManagedSource{
+		ID:          newID,
+		Source:      clonedSrc,
+		Enabled:     enabled,
+		DisplayName: &dn,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if dg := strings.TrimSpace(opts.DisplayGroup); dg != "" {
+		cloned.DisplayGroup = &dg
+	} else if orig.DisplayGroup != nil && strings.TrimSpace(*orig.DisplayGroup) != "" {
+		g := strings.TrimSpace(*orig.DisplayGroup)
+		cloned.DisplayGroup = &g
+	}
+	if opts.DisplayType != nil {
+		v := *opts.DisplayType
+		cloned.DisplayType = &v
+	} else if orig.DisplayType != nil {
+		v := *orig.DisplayType
+		cloned.DisplayType = &v
+	}
+	if orig.MinIntervalMS != nil {
+		v := *orig.MinIntervalMS
+		cloned.MinIntervalMS = &v
+	}
+	if opts.ShareAuth {
+		ownerID := s.resolveAuthOwnerIDLocked(sourceID)
+		cloned.AuthSourceID = &ownerID
+	} else if orig.DeviceID != nil && strings.TrimSpace(*orig.DeviceID) != "" {
+		d := strings.TrimSpace(*orig.DeviceID)
+		cloned.DeviceID = &d
+	}
+
+	s.sources[newID] = cloned
+	if err := s.persistSourcesLocked(); err != nil {
+		delete(s.sources, newID)
+		return ManagedSource{}, true, err
+	}
+	if opts.ShareAuth {
+		// 实时共享登录态时：Cookie/loginHeader/userInfo 均实时读取主实例，
+		// 仅把原实例当前的 sourceVariable 复制一份作为新实例的独立起始配置。
+		origSnap := s.getSourceStateLocked(sourceID)
+		localSnap := &SourceStateSnapshot{
+			Cookies: make(map[string]string),
+			KV:      make(map[string]legado.KVEntry),
+		}
+		for k, v := range origSnap.KV {
+			if isInstanceLocalKVKey(k) && (v.ExpiresAt == 0 || v.ExpiresAt > now) {
+				localSnap.KV[k] = v
+			}
+		}
+		if len(localSnap.KV) > 0 {
+			if err := s.saveSourceStateLocked(newID, localSnap); err != nil {
+				return *cloned, true, err
+			}
+		}
+	} else if opts.CopyState {
+		origSnap := s.getEffectiveSourceStateLocked(sourceID)
+		cpSnap := &SourceStateSnapshot{
+			Cookies: legado.CloneStringMap(origSnap.Cookies),
+			KV:      make(map[string]legado.KVEntry, len(origSnap.KV)),
+		}
+		for k, v := range origSnap.KV {
+			if v.ExpiresAt == 0 || v.ExpiresAt > now {
+				cpSnap.KV[k] = v
+			}
+		}
+		if err := s.saveSourceStateLocked(newID, cpSnap); err != nil {
+			return *cloned, true, err
+		}
+	}
+	return *cloned, true, nil
+}
+
+func (s *Store) resolveAuthOwnerIDLocked(sourceID string) string {
+	cur, ok := s.sources[sourceID]
+	if !ok || cur == nil || cur.AuthSourceID == nil {
+		return sourceID
+	}
+	target := strings.TrimSpace(*cur.AuthSourceID)
+	if target == "" || target == sourceID {
+		return sourceID
+	}
+	visited := map[string]struct{}{sourceID: {}}
+	for {
+		if _, seen := visited[target]; seen {
+			return sourceID
+		}
+		visited[target] = struct{}{}
+		tSrc, exists := s.sources[target]
+		if !exists || tSrc == nil {
+			return sourceID
+		}
+		if tSrc.AuthSourceID == nil || strings.TrimSpace(*tSrc.AuthSourceID) == "" {
+			return target
+		}
+		next := strings.TrimSpace(*tSrc.AuthSourceID)
+		if next == target {
+			return target
+		}
+		target = next
+	}
+}
+
+// ResolveAuthSourceID 返回该书源实际承载 Cookie / LoginHeader / DeviceID 的主实例 ID。
+// 未配置共享登录态时返回 sourceID 本身。
+func (s *Store) ResolveAuthSourceID(sourceID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveAuthOwnerIDLocked(sourceID)
+}
+
+func (s *Store) invalidateAuthGroupCachesLocked(authOwnerID string) {
+	s.InvalidateSourceCaches(authOwnerID)
+	for id := range s.sources {
+		if id != authOwnerID && s.resolveAuthOwnerIDLocked(id) == authOwnerID {
+			s.InvalidateSourceCaches(id)
+		}
+	}
+}
+
 func (s *Store) DeleteSource(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.sources[id]; !ok {
+	deleting, ok := s.sources[id]
+	if !ok {
 		return false, nil
 	}
+
+	// 若仍有克隆实例共享即将被删除书源的登录态，自动将共享会话与设备标识迁移给首个存活子实例，避免登录态丢失
+	var dependents []*ManagedSource
+	for otherID, other := range s.sources {
+		if otherID != id && other.AuthSourceID != nil && strings.TrimSpace(*other.AuthSourceID) == id {
+			dependents = append(dependents, other)
+		}
+	}
+	if len(dependents) > 0 {
+		sort.Slice(dependents, func(i, j int) bool {
+			if dependents[i].CreatedAt != dependents[j].CreatedAt {
+				return dependents[i].CreatedAt < dependents[j].CreatedAt
+			}
+			return dependents[i].ID < dependents[j].ID
+		})
+		oldSnap := s.getSourceStateLocked(id)
+		newOwner := dependents[0]
+		ownerSnap := s.getSourceStateLocked(newOwner.ID)
+		now := time.Now().UnixMilli()
+		for dom, ck := range oldSnap.Cookies {
+			if _, exists := ownerSnap.Cookies[dom]; !exists {
+				ownerSnap.Cookies[dom] = ck
+			}
+		}
+		for k, v := range oldSnap.KV {
+			if isInstanceLocalKVKey(k) {
+				continue
+			}
+			if v.ExpiresAt == 0 || v.ExpiresAt > now {
+				if _, exists := ownerSnap.KV[k]; !exists {
+					ownerSnap.KV[k] = v
+				}
+			}
+		}
+		_ = s.saveSourceStateLocked(newOwner.ID, ownerSnap)
+		newOwner.AuthSourceID = nil
+		if newOwner.DeviceID == nil && deleting.DeviceID != nil && strings.TrimSpace(*deleting.DeviceID) != "" {
+			d := strings.TrimSpace(*deleting.DeviceID)
+			newOwner.DeviceID = &d
+		}
+		newOwner.UpdatedAt = now
+		for _, sib := range dependents[1:] {
+			ownerRef := newOwner.ID
+			sib.AuthSourceID = &ownerRef
+			sib.UpdatedAt = now
+		}
+	}
+
 	delete(s.sources, id)
 	delete(s.states, id)
 	s.InvalidateSourceCaches(id)
@@ -693,21 +1000,46 @@ func (s *Store) getSourceStateLocked(sourceID string) *SourceStateSnapshot {
 	return snap
 }
 
-func (s *Store) GetSourceState(sourceID string) SourceStateSnapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	orig := s.getSourceStateLocked(sourceID)
-	out := SourceStateSnapshot{
-		Cookies: legado.CloneStringMap(orig.Cookies),
-		KV:      make(map[string]legado.KVEntry, len(orig.KV)),
-	}
+func (s *Store) getEffectiveSourceStateLocked(sourceID string) SourceStateSnapshot {
 	now := time.Now().UnixMilli()
-	for k, v := range orig.KV {
-		if v.ExpiresAt == 0 || v.ExpiresAt > now {
+	authID := s.resolveAuthOwnerIDLocked(sourceID)
+	if authID == sourceID {
+		orig := s.getSourceStateLocked(sourceID)
+		out := SourceStateSnapshot{
+			Cookies: legado.CloneStringMap(orig.Cookies),
+			KV:      make(map[string]legado.KVEntry, len(orig.KV)),
+		}
+		for k, v := range orig.KV {
+			if v.ExpiresAt == 0 || v.ExpiresAt > now {
+				out.KV[k] = v
+			}
+		}
+		return out
+	}
+
+	authSnap := s.getSourceStateLocked(authID)
+	ownSnap := s.getSourceStateLocked(sourceID)
+	out := SourceStateSnapshot{
+		Cookies: legado.CloneStringMap(authSnap.Cookies),
+		KV:      make(map[string]legado.KVEntry, len(authSnap.KV)+len(ownSnap.KV)),
+	}
+	for k, v := range authSnap.KV {
+		if !isInstanceLocalKVKey(k) && (v.ExpiresAt == 0 || v.ExpiresAt > now) {
+			out.KV[k] = v
+		}
+	}
+	for k, v := range ownSnap.KV {
+		if isInstanceLocalKVKey(k) && (v.ExpiresAt == 0 || v.ExpiresAt > now) {
 			out.KV[k] = v
 		}
 	}
 	return out
+}
+
+func (s *Store) GetSourceState(sourceID string) SourceStateSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getEffectiveSourceStateLocked(sourceID)
 }
 
 func (s *Store) saveSourceStateLocked(sourceID string, snap *SourceStateSnapshot) error {
@@ -720,13 +1052,11 @@ func (s *Store) saveSourceStateLocked(sourceID string, snap *SourceStateSnapshot
 	return config.WriteFileAtomic(s.statePath(sourceID), raw, 0o600)
 }
 
-func (s *Store) ApplyMutations(sourceID string, m legado.StateMutations) error {
+func (s *Store) applyMutationsToTargetLocked(targetID string, m legado.StateMutations) (bool, error) {
 	if len(m.CookiesSet) == 0 && len(m.CookiesDeleted) == 0 && len(m.KVSet) == 0 && len(m.KVDeleted) == 0 {
-		return nil
+		return false, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	snap := s.getSourceStateLocked(sourceID)
+	snap := s.getSourceStateLocked(targetID)
 	changed := false
 	for _, del := range m.CookiesDeleted {
 		if _, exists := snap.Cookies[del]; exists {
@@ -767,9 +1097,52 @@ func (s *Store) ApplyMutations(sourceID string, m legado.StateMutations) error {
 		}
 	}
 	if !changed {
+		return false, nil
+	}
+	return true, s.saveSourceStateLocked(targetID, snap)
+}
+
+func (s *Store) ApplyMutations(sourceID string, m legado.StateMutations) error {
+	if len(m.CookiesSet) == 0 && len(m.CookiesDeleted) == 0 && len(m.KVSet) == 0 && len(m.KVDeleted) == 0 {
 		return nil
 	}
-	return s.saveSourceStateLocked(sourceID, snap)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	authID := s.resolveAuthOwnerIDLocked(sourceID)
+	if authID == sourceID {
+		_, err := s.applyMutationsToTargetLocked(sourceID, m)
+		return err
+	}
+
+	// 共享登录态时：Cookie 与会话 KV 写入主登录源；sourceVariable_* 仅写入当前实例自身。
+	authMut := legado.StateMutations{
+		CookiesSet:     m.CookiesSet,
+		CookiesDeleted: m.CookiesDeleted,
+		KVSet:          make(map[string]legado.KVEntry),
+	}
+	ownMut := legado.StateMutations{
+		KVSet: make(map[string]legado.KVEntry),
+	}
+	for k, v := range m.KVSet {
+		if isInstanceLocalKVKey(k) {
+			ownMut.KVSet[k] = v
+		} else {
+			authMut.KVSet[k] = v
+		}
+	}
+	for _, del := range m.KVDeleted {
+		if isInstanceLocalKVKey(del) {
+			ownMut.KVDeleted = append(ownMut.KVDeleted, del)
+		} else {
+			authMut.KVDeleted = append(authMut.KVDeleted, del)
+		}
+	}
+
+	if _, err := s.applyMutationsToTargetLocked(authID, authMut); err != nil {
+		return err
+	}
+	_, err := s.applyMutationsToTargetLocked(sourceID, ownMut)
+	return err
 }
 
 type ManualStatePatch struct {
@@ -783,55 +1156,80 @@ type ManualStatePatch struct {
 func (s *Store) PatchSourceManualState(sourceID, bookSourceURL string, p ManualStatePatch) (SourceStateSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	authID := s.resolveAuthOwnerIDLocked(sourceID)
 	if p.ClearState {
 		empty := &SourceStateSnapshot{Cookies: make(map[string]string), KV: make(map[string]legado.KVEntry)}
 		if err := s.saveSourceStateLocked(sourceID, empty); err != nil {
 			return SourceStateSummary{}, err
 		}
-		s.InvalidateSourceCaches(sourceID)
-		return summarizeLocked(empty, bookSourceURL), nil
+		if authID == sourceID {
+			s.invalidateAuthGroupCachesLocked(sourceID)
+		} else {
+			s.InvalidateSourceCaches(sourceID)
+		}
+		eff := s.getEffectiveSourceStateLocked(sourceID)
+		return summarizeLocked(&eff, bookSourceURL), nil
 	}
-	snap := s.getSourceStateLocked(sourceID)
+
+	ownChanged := false
+	authChanged := false
 	if p.Variable != nil {
+		ownSnap := s.getSourceStateLocked(sourceID)
 		key := "sourceVariable_" + bookSourceURL
 		if *p.Variable == "" {
-			delete(snap.KV, key)
+			delete(ownSnap.KV, key)
 		} else {
-			snap.KV[key] = legado.KVEntry{Value: *p.Variable, ExpiresAt: 0}
+			ownSnap.KV[key] = legado.KVEntry{Value: *p.Variable, ExpiresAt: 0}
 		}
-	}
-	if p.LoginHeader != nil {
-		key := "loginHeader_" + bookSourceURL
-		t := strings.TrimSpace(*p.LoginHeader)
-		if t == "" {
-			delete(snap.KV, key)
-		} else {
-			snap.KV[key] = legado.KVEntry{Value: t, ExpiresAt: 0}
+		if err := s.saveSourceStateLocked(sourceID, ownSnap); err != nil {
+			return SourceStateSummary{}, err
 		}
+		ownChanged = true
 	}
-	if p.CookieDomain != nil && strings.TrimSpace(*p.CookieDomain) != "" {
-		dom := strings.ToLower(strings.TrimSpace(*p.CookieDomain))
-		val := ""
-		if p.CookieValue != nil {
-			val = strings.TrimSpace(*p.CookieValue)
+
+	if p.LoginHeader != nil || (p.CookieDomain != nil && strings.TrimSpace(*p.CookieDomain) != "") {
+		authSnap := s.getSourceStateLocked(authID)
+		if p.LoginHeader != nil {
+			key := "loginHeader_" + bookSourceURL
+			t := strings.TrimSpace(*p.LoginHeader)
+			if t == "" {
+				delete(authSnap.KV, key)
+			} else {
+				authSnap.KV[key] = legado.KVEntry{Value: t, ExpiresAt: 0}
+			}
 		}
-		if val == "" {
-			delete(snap.Cookies, dom)
-		} else {
-			snap.Cookies[dom] = val
+		if p.CookieDomain != nil && strings.TrimSpace(*p.CookieDomain) != "" {
+			dom := strings.ToLower(strings.TrimSpace(*p.CookieDomain))
+			val := ""
+			if p.CookieValue != nil {
+				val = strings.TrimSpace(*p.CookieValue)
+			}
+			if val == "" {
+				delete(authSnap.Cookies, dom)
+			} else {
+				authSnap.Cookies[dom] = val
+			}
 		}
+		if err := s.saveSourceStateLocked(authID, authSnap); err != nil {
+			return SourceStateSummary{}, err
+		}
+		authChanged = true
 	}
-	if err := s.saveSourceStateLocked(sourceID, snap); err != nil {
-		return SourceStateSummary{}, err
+
+	if authChanged {
+		s.invalidateAuthGroupCachesLocked(authID)
+	} else if ownChanged {
+		s.InvalidateSourceCaches(sourceID)
 	}
-	s.InvalidateSourceCaches(sourceID)
-	return summarizeLocked(snap, bookSourceURL), nil
+	eff := s.getEffectiveSourceStateLocked(sourceID)
+	return summarizeLocked(&eff, bookSourceURL), nil
 }
 
 func (s *Store) SummarizeSourceState(sourceID, bookSourceURL string) SourceStateSummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return summarizeLocked(s.getSourceStateLocked(sourceID), bookSourceURL)
+	eff := s.getEffectiveSourceStateLocked(sourceID)
+	return summarizeLocked(&eff, bookSourceURL)
 }
 
 func summarizeLocked(snap *SourceStateSnapshot, bookSourceURL string) SourceStateSummary {

@@ -95,7 +95,8 @@ func RunTaskWithOptions[T any](
 	opts TaskOptions,
 	fn func(session *legado.JSSession) (*legado.ExecutionResult[T], error),
 ) (*legado.ExecutionResult[T], error) {
-	slot := r.slotFor(managed.ID)
+	authOwnerID := r.store.ResolveAuthSourceID(managed.ID)
+	slot := r.slotFor(authOwnerID)
 	select {
 	case slot.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -113,6 +114,10 @@ func RunTaskWithOptions[T any](
 	deviceID := set.DeviceID
 	if managed.DeviceID != nil && *managed.DeviceID != "" {
 		deviceID = *managed.DeviceID
+	} else if authOwnerID != managed.ID {
+		if owner, ok := r.store.GetSource(authOwnerID); ok && owner.DeviceID != nil && *owner.DeviceID != "" {
+			deviceID = *owner.DeviceID
+		}
 	}
 
 	snap := r.store.GetSourceState(managed.ID)

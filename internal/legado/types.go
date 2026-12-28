@@ -145,8 +145,8 @@ func (s BookSource) IsJSBookSource() bool {
 	return strings.TrimSpace(s.MainJS) != ""
 }
 
-func (s BookSource) BookType() int {
-	switch s.BookSourceType {
+func BookTypeFromSourceType(sourceType int) int {
+	switch sourceType {
 	case BookSourceTypeFile:
 		return BookTypeText | BookTypeFile
 	case BookSourceTypeImage:
@@ -158,6 +158,10 @@ func (s BookSource) BookType() int {
 	default:
 		return BookTypeText
 	}
+}
+
+func (s BookSource) BookType() int {
+	return BookTypeFromSourceType(s.BookSourceType)
 }
 
 type SearchBook struct {
