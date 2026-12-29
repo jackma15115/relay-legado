@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1209,7 +1211,10 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 				return nil, errors.New("章节正文为空，请稍后重试")
 			}
 			if fctx.Err() == nil && !res.HasFetchError {
-				s.Store.ResponseCache.Set(cacheKey, got, s.Cfg.Snapshot().CacheTTL.Content)
+				ttl := resolveContentCacheTTL(s.Cfg.Snapshot().CacheTTL.Content, got, book.Type, managed.PublicType())
+				if ttl > 0 {
+					s.Store.ResponseCache.Set(cacheKey, got, ttl)
+				}
 			}
 			return got, nil
 		})
@@ -1253,6 +1258,30 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 			"content": outputText,
 		},
 	})
+}
+
+var expiringMediaQueryRe = regexp.MustCompile(`(?i)(?:[?&]|%3f|%26)(?:auth_key|expires?|sign(?:ature)?|token|x-oss-expires|q-sign-time|t|k)(?:=|%3d)`)
+
+// resolveContentCacheTTL 为含短效签名链接（如 auth_key/sign/token）的漫画或听书章节自动收紧缓存上限，
+// 避免 6 小时默认正文缓存导致上游图床/音频签名链接在缓存期内过期返回 403/502；纯文本小说仍沿用完整配置 TTL。
+func resolveContentCacheTTL(baseTTL int, content string, bookType int, publicSourceType int) int {
+	if baseTTL <= 0 {
+		return 0
+	}
+	isMedia := (bookType&(legado.BookTypeImage|legado.BookTypeAudio|legado.BookTypeVideo)) != 0 ||
+		publicSourceType == legado.BookSourceTypeImage ||
+		publicSourceType == legado.BookSourceTypeAudio ||
+		publicSourceType == legado.BookSourceTypeVideo
+	hasMediaMarkup := strings.Contains(strings.ToLower(content), "<img") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(content)), "http://") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(content)), "https://")
+	if (isMedia || hasMediaMarkup) && expiringMediaQueryRe.MatchString(content) {
+		const maxSignedMediaTTL = 300 // 最多缓存 5 分钟，防止 CDN 签名失效
+		if baseTTL > maxSignedMediaTTL {
+			return maxSignedMediaTTL
+		}
+	}
+	return baseTTL
 }
 
 func parseSourceStaticHeaders(rawHeader string) map[string]string {
@@ -1301,6 +1330,89 @@ func extractProxyableAudioURL(content string, isAudioBook bool) (string, bool) {
 	return "", false
 }
 
+func isHTTPURL(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+}
+
+func registrableHostKey(host string) string {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	if h == "" {
+		return ""
+	}
+	if net.ParseIP(h) != nil || !strings.Contains(h, ".") {
+		return h
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) <= 2 {
+		return h
+	}
+	last2 := parts[len(parts)-2] + "." + parts[len(parts)-1]
+	switch last2 {
+	case "com.cn", "net.cn", "org.cn", "gov.cn", "co.jp", "co.uk", "com.hk", "com.tw":
+		if len(parts) >= 3 {
+			return parts[len(parts)-3] + "." + last2
+		}
+	}
+	return last2
+}
+
+func isSameSiteURL(a, b string) bool {
+	if !isHTTPURL(a) || !isHTTPURL(b) {
+		return false
+	}
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Hostname() == "" || ub.Hostname() == "" {
+		return false
+	}
+	if strings.EqualFold(ua.Hostname(), ub.Hostname()) {
+		return true
+	}
+	// IP 地址或 localhost 仅在完全相同主机时视为同站
+	if net.ParseIP(ua.Hostname()) != nil || net.ParseIP(ub.Hostname()) != nil {
+		return false
+	}
+	ka := registrableHostKey(ua.Hostname())
+	kb := registrableHostKey(ub.Hostname())
+	return ka != "" && ka == kb
+}
+
+func setHeaderCI(headers map[string]string, key, val string) {
+	for k := range headers {
+		if strings.EqualFold(k, key) {
+			delete(headers, k)
+		}
+	}
+	headers[key] = val
+}
+
+func deleteHeaderCI(headers map[string]string, key string) {
+	for k := range headers {
+		if strings.EqualFold(k, key) {
+			delete(headers, k)
+		}
+	}
+}
+
+func hasHeaderCI(headers map[string]string, key string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeCrossSiteHeader(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "user-agent", "accept", "accept-language":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
 	if code != 0 {
@@ -1321,47 +1433,69 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 对齐 Legado 真实行为：
+	// - 仅在与书源同站时默认附带书源 Referer 与登录头；
+	// - 跨站第三方图床/音频 CDN（如包子漫画等允许空 Referer 但拦截外站 Referer 的 CDN）默认不发送外站 Referer，
+	//   也不向无关第三方域名泄露书源登录凭据；
+	// - 资源 URL 选项 `,{"headers":{...}}` 拥有最高优先级（显式指定或清空 Referer 均严格遵从）。
+	sameSite := isSameSiteURL(targetURL, managed.Source.BookSourceURL)
 	headers := map[string]string{
 		"User-Agent": legado.DefaultUserAgent,
-		"Referer":    managed.Source.BookSourceURL,
 	}
-	// 合并书源静态 header、已保存 loginHeader 与资源 URL 选项内的自定义 headers（后者优先级最高）
+	explicitReferer := false
+
 	for k, v := range parseSourceStaticHeaders(managed.Source.Header) {
-		headers[k] = v
+		if !sameSite && !isSafeCrossSiteHeader(k) {
+			continue
+		}
+		if strings.EqualFold(k, "Referer") {
+			explicitReferer = true
+		}
+		setHeaderCI(headers, k, v)
 	}
 	snap := s.Store.GetSourceState(managed.ID)
-	if loginHdrRec, ok := snap.KV["loginHeader_"+managed.Source.BookSourceURL]; ok {
-		for k, v := range parseSourceStaticHeaders(loginHdrRec.Value) {
-			headers[k] = v
+	if sameSite {
+		if loginHdrRec, ok := snap.KV["loginHeader_"+managed.Source.BookSourceURL]; ok {
+			for k, v := range parseSourceStaticHeaders(loginHdrRec.Value) {
+				if strings.EqualFold(k, "Referer") {
+					explicitReferer = true
+				}
+				setHeaderCI(headers, k, v)
+			}
 		}
 	}
 	for k, v := range legado.ParseURLOptionHeaders(optJSON) {
-		headers[k] = v
+		if strings.EqualFold(k, "Referer") {
+			explicitReferer = true
+			if strings.TrimSpace(v) == "" {
+				deleteHeaderCI(headers, "Referer")
+				continue
+			}
+		}
+		setHeaderCI(headers, k, v)
 	}
 
-	hasCookie := false
-	for k := range headers {
-		if strings.EqualFold(k, "Cookie") {
-			hasCookie = true
-			break
-		}
+	if !explicitReferer && sameSite && isHTTPURL(managed.Source.BookSourceURL) {
+		setHeaderCI(headers, "Referer", managed.Source.BookSourceURL)
 	}
-	if !hasCookie {
+
+	if !hasHeaderCI(headers, "Cookie") {
 		jar := legado.NewMemoryCookieJar(snap.Cookies)
 		if ck := jar.GetCookie(targetURL); ck != "" {
-			headers["Cookie"] = ck
+			setHeaderCI(headers, "Cookie", ck)
 		}
 	}
 
+	canFallbackReferer := !explicitReferer && !sameSite && isHTTPURL(managed.Source.BookSourceURL)
 	policy := s.Runner.SSRFPolicy()
 
 	// 流式音频/媒体透传模式：零内存缓冲，原生透传 Range / 206 断点续传，适配 2C1G 内存预算
 	if kind == "audio" || kind == "media" {
 		if rng := strings.TrimSpace(r.Header.Get("Range")); rng != "" {
-			headers["Range"] = rng
+			setHeaderCI(headers, "Range", rng)
 		}
 		if ifRng := strings.TrimSpace(r.Header.Get("If-Range")); ifRng != "" {
-			headers["If-Range"] = ifRng
+			setHeaderCI(headers, "If-Range", ifRng)
 		}
 		method := http.MethodGet
 		if r.Method == http.MethodHead {
@@ -1376,6 +1510,20 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
+		}
+		if (stream.Status == http.StatusForbidden || stream.Status == http.StatusUnauthorized) && canFallbackReferer {
+			_ = stream.Body.Close()
+			setHeaderCI(headers, "Referer", managed.Source.BookSourceURL)
+			stream, err = netx.FetchStream(r.Context(), netx.Request{
+				URL:             targetURL,
+				Method:          method,
+				Headers:         headers,
+				FollowRedirects: true,
+			}, policy)
+			if err != nil {
+				writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
 		}
 		defer stream.Body.Close()
 
@@ -1429,6 +1577,17 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
+	}
+	if (resp.Status == http.StatusForbidden || resp.Status == http.StatusUnauthorized) && canFallbackReferer {
+		setHeaderCI(headers, "Referer", managed.Source.BookSourceURL)
+		if retryResp, retryErr := netx.Fetch(r.Context(), netx.Request{
+			URL:             targetURL,
+			Method:          http.MethodGet,
+			Headers:         headers,
+			FollowRedirects: true,
+		}, policy); retryErr == nil {
+			resp = retryResp
+		}
 	}
 	if resp.Status >= 400 {
 		writeAPIJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": fmt.Sprintf("上游图片返回 HTTP %d", resp.Status)})

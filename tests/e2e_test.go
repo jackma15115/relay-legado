@@ -2331,3 +2331,111 @@ func TestEnabledExploreToggleAndTypeFilteredSearch(t *testing.T) {
 		t.Fatalf("expected re-enabled explore/kinds to succeed, got %d %v", kResp2.StatusCode, kBody2)
 	}
 }
+
+func TestCrossSiteAssetNoForeignRefererAnd403Fallback(t *testing.T) {
+	realPNG := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+		0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+		0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+		0x44, 0xAE, 0x42, 0x60, 0x82,
+	}
+	fakePlaceholderPNG := append([]byte(nil), realPNG...)
+	fakePlaceholderPNG = append(fakePlaceholderPNG, []byte("HOTLINK_PLACEHOLDER")...)
+
+	var sawAuthOnThirdParty atomic.Bool
+	// 第三方图床服务器（与书源 host 不同：127.0.0.1 vs https://source-origin.invalid）
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			sawAuthOnThirdParty.Store(true)
+		}
+		switch r.URL.Path {
+		case "/baozi.png":
+			// 模拟包子漫画图床：空 Referer 返回真图，任意外站 Referer 返回 200 盗链占位图
+			w.Header().Set("Content-Type", "image/png")
+			if r.Header.Get("Referer") != "" {
+				_, _ = w.Write(fakePlaceholderPNG)
+				return
+			}
+			_, _ = w.Write(realPNG)
+		case "/explicit-ref.png":
+			if r.Header.Get("Referer") != "https://m.kanman.com/ch/1" {
+				http.Error(w, "bad referer", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(realPNG)
+		case "/need-source-ref.png":
+			// 模拟极少数要求书源 Referer 的第三方图床：空 Referer 返回 403，带书源 Referer 放行
+			if r.Header.Get("Referer") != "https://source-origin.invalid" {
+				http.Error(w, "need source referer", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(realPNG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdn.Close()
+
+	dataDir := t.TempDir()
+	ts, _ := newTestRelayServer(t, dataDir, 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  "https://source-origin.invalid",
+		"bookSourceName": "跨站图床漫画源",
+		"bookSourceType": 2,
+		"header":         `{"Referer":"https://source-origin.invalid/","Authorization":"Bearer secret-should-not-leak"}`,
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d", impResp.StatusCode)
+	}
+	sourceID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 第三方图床默认不带外站 Referer（避免触发 200 盗链占位图）
+	res1, err := http.Get(ts.URL + "/api/v1/asset?source=" + sourceID + "&url=" + url.QueryEscape(cdn.URL+"/baozi.png"))
+	if err != nil {
+		t.Fatalf("baozi asset failed: %v", err)
+	}
+	body1, _ := io.ReadAll(res1.Body)
+	_ = res1.Body.Close()
+	if res1.StatusCode != http.StatusOK || !bytes.Equal(body1, realPNG) {
+		t.Fatalf("expected real image without foreign referer, got status=%d len=%d (placeholder len=%d)", res1.StatusCode, len(body1), len(fakePlaceholderPNG))
+	}
+
+	// 2. 资源 URL 显式带 ,{"headers":{"Referer":...}} 时必须原样透传
+	explicitURL := cdn.URL + `/explicit-ref.png,{"headers":{"Referer":"https://m.kanman.com/ch/1"}}`
+	res2, err := http.Get(ts.URL + "/api/v1/asset?source=" + sourceID + "&url=" + url.QueryEscape(explicitURL))
+	if err != nil {
+		t.Fatalf("explicit referer asset failed: %v", err)
+	}
+	body2, _ := io.ReadAll(res2.Body)
+	_ = res2.Body.Close()
+	if res2.StatusCode != http.StatusOK || !bytes.Equal(body2, realPNG) {
+		t.Fatalf("expected 200 with explicit URL Referer, got status=%d body=%s", res2.StatusCode, string(body2))
+	}
+
+	// 3. 第三方图床在空 Referer 下返回 403 时，自动带书源 Referer 重试并成功
+	res3, err := http.Get(ts.URL + "/api/v1/asset?source=" + sourceID + "&url=" + url.QueryEscape(cdn.URL+"/need-source-ref.png"))
+	if err != nil {
+		t.Fatalf("fallback referer asset failed: %v", err)
+	}
+	body3, _ := io.ReadAll(res3.Body)
+	_ = res3.Body.Close()
+	if res3.StatusCode != http.StatusOK || !bytes.Equal(body3, realPNG) {
+		t.Fatalf("expected 200 after 403 Referer fallback, got status=%d body=%s", res3.StatusCode, string(body3))
+	}
+
+	// 4. 绝不向跨站第三方图床泄露书源的 Authorization 凭据头
+	if sawAuthOnThirdParty.Load() {
+		t.Fatalf("Authorization header leaked to cross-site third-party CDN!")
+	}
+}
