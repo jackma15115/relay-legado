@@ -25,17 +25,18 @@ import (
 var ErrInvalidSourceConfig = errors.New("invalid source config")
 
 type ManagedSource struct {
-	ID            string            `json:"id"`
-	Source        legado.BookSource `json:"source"`
-	Enabled       bool              `json:"enabled"`
-	DisplayName   *string           `json:"displayName,omitempty"`
-	DisplayGroup  *string           `json:"displayGroup,omitempty"`
-	DisplayType   *int              `json:"displayType,omitempty"`
-	AuthSourceID  *string           `json:"authSourceId,omitempty"`
-	MinIntervalMS *int64            `json:"minIntervalMs,omitempty"`
-	DeviceID      *string           `json:"deviceId,omitempty"`
-	CreatedAt     int64             `json:"createdAt"`
-	UpdatedAt     int64             `json:"updatedAt"`
+	ID             string            `json:"id"`
+	Source         legado.BookSource `json:"source"`
+	Enabled        bool              `json:"enabled"`
+	EnabledExplore *bool             `json:"enabledExplore,omitempty"`
+	DisplayName    *string           `json:"displayName,omitempty"`
+	DisplayGroup   *string           `json:"displayGroup,omitempty"`
+	DisplayType    *int              `json:"displayType,omitempty"`
+	AuthSourceID   *string           `json:"authSourceId,omitempty"`
+	MinIntervalMS  *int64            `json:"minIntervalMs,omitempty"`
+	DeviceID       *string           `json:"deviceId,omitempty"`
+	CreatedAt      int64             `json:"createdAt"`
+	UpdatedAt      int64             `json:"updatedAt"`
 }
 
 func isInstanceLocalKVKey(k string) bool {
@@ -55,6 +56,17 @@ func (m ManagedSource) PublicType() int {
 
 func (m ManagedSource) PublicBookType() int {
 	return legado.BookTypeFromSourceType(m.PublicType())
+}
+
+// ExploreEnabled 返回该托管实例是否对外开放发现/推荐（优先读取实例覆盖值，其次继承原书源开关，默认开启）。
+func (m ManagedSource) ExploreEnabled() bool {
+	if m.EnabledExplore != nil {
+		return *m.EnabledExplore
+	}
+	if m.Source.EnabledExplore != nil {
+		return *m.Source.EnabledExplore
+	}
+	return true
 }
 
 func (m ManagedSource) PublicName() string {
@@ -80,6 +92,7 @@ func (m ManagedSource) PublicGroup() string {
 
 type SourceMetaPatch struct {
 	Enabled           *bool
+	EnabledExplore    *bool
 	DisplayName       *string
 	ClearDisplayName  bool
 	DisplayGroup      *string
@@ -96,12 +109,13 @@ type SourceMetaPatch struct {
 }
 
 type CloneSourceOptions struct {
-	DisplayName  string
-	DisplayGroup string
-	DisplayType  *int
-	ShareAuth    bool
-	CopyState    bool
-	Enabled      *bool
+	DisplayName    string
+	DisplayGroup   string
+	DisplayType    *int
+	ShareAuth      bool
+	CopyState      bool
+	Enabled        *bool
+	EnabledExplore *bool
 }
 
 type SourceStateSnapshot struct {
@@ -641,11 +655,20 @@ func (s *Store) UpdateSourceMeta(id string, p SourceMetaPatch) (ManagedSource, b
 	}
 	if p.RawSource != nil {
 		cur.Source = *p.RawSource
+		if p.EnabledExplore == nil && p.RawSource.EnabledExplore != nil {
+			v := *p.RawSource.EnabledExplore
+			cur.EnabledExplore = &v
+		}
 	}
 	if p.Enabled != nil {
 		cur.Enabled = *p.Enabled
 		b := *p.Enabled
 		cur.Source.Enabled = &b
+	}
+	if p.EnabledExplore != nil {
+		v := *p.EnabledExplore
+		cur.EnabledExplore = &v
+		cur.Source.EnabledExplore = &v
 	}
 	if p.ClearDisplayName {
 		cur.DisplayName = nil
@@ -805,6 +828,15 @@ func (s *Store) CloneSource(sourceID string, opts CloneSourceOptions) (ManagedSo
 	} else if orig.DisplayType != nil {
 		v := *orig.DisplayType
 		cloned.DisplayType = &v
+	}
+	if opts.EnabledExplore != nil {
+		v := *opts.EnabledExplore
+		cloned.EnabledExplore = &v
+		cloned.Source.EnabledExplore = &v
+	} else if orig.EnabledExplore != nil {
+		v := *orig.EnabledExplore
+		cloned.EnabledExplore = &v
+		cloned.Source.EnabledExplore = &v
 	}
 	if orig.MinIntervalMS != nil {
 		v := *orig.MinIntervalMS

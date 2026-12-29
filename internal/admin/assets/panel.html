@@ -636,6 +636,12 @@
       </div>
     </div>
     <div class="field">
+      <label class="row" style="gap:8px;cursor:pointer">
+        <input id="edit-enabled-explore" type="checkbox" style="width:auto"/>
+        <span>启用发现 / 推荐榜单（关闭后下游发现页与手机 Legado 不再下发该实例的重复推荐）</span>
+      </label>
+    </div>
+    <div class="field">
       <label>原始 Legado 书源 JSON</label>
       <textarea id="edit-json" style="min-height:240px"></textarea>
     </div>
@@ -665,8 +671,8 @@
       </div>
     </div>
     <div class="field">
-      <label>下发类型覆盖（选「图片 / 漫画」可让 Web 与手机 Legado 自动进入漫画模式）</label>
-      <select id="clone-display-type">
+      <label>下发类型覆盖（选「音频 / 听书」或「图片 / 漫画」可让下游自动进入对应阅读器）</label>
+      <select id="clone-display-type" onchange="onCloneDisplayTypeChange()">
         <option value="">沿用原书源类型</option>
         <option value="0">0 · 文本 / 小说</option>
         <option value="1">1 · 音频 / 听书</option>
@@ -674,6 +680,15 @@
         <option value="3">3 · 文件下载</option>
         <option value="4">4 · 视频</option>
       </select>
+    </div>
+    <div class="field">
+      <label class="row" style="gap:8px;cursor:pointer">
+        <input id="clone-enabled-explore" type="checkbox" checked style="width:auto"/>
+        <span>启用发现 / 推荐榜单</span>
+      </label>
+      <div id="clone-explore-hint" class="muted" style="font-size:12px;margin-top:4px">
+        跨类型克隆（如从小说源克隆出听书/漫画实例）时建议关闭，避免发现页返回与原小说源相同的榜单。
+      </div>
     </div>
     <div class="field">
       <label>登录态与设备标识策略</label>
@@ -835,11 +850,12 @@ function renderSources() {
 
   tbody.innerHTML = list.map(item => {
     const pubType = item.publicType != null ? item.publicType : (item.bookSourceType || 0);
-    const typePillCls = pubType === 2 ? 'pill ok' : 'pill off';
+    const typePillCls = pubType === 2 ? 'pill ok' : (pubType === 1 ? 'pill warn' : 'pill off');
     const typeLabel = sourceTypeLabel(pubType) + (item.displayType != null ? '·覆盖' : '');
     const caps = ['<span class="' + typePillCls + '">' + esc(typeLabel) + '</span>'];
     if (item.hasSearch) caps.push('<span class="pill">搜索</span>');
     if (item.hasExplore) caps.push('<span class="pill">发现</span>');
+    else if (item.sourceHasExplore) caps.push('<span class="pill off">发现已关</span>');
     if (item.isJsSource) caps.push('<span class="pill warn">JS源</span>');
     const st = item.state || {};
     const credInfo = [];
@@ -867,6 +883,7 @@ function renderSources() {
       '<td class="mono">' + esc(intervalText) + '</td>' +
       '<td><div class="row" style="gap:6px">' +
         '<button class="sm" onclick="toggleSource(\'' + esc(item.id) + '\',' + (!item.enabled) + ')">' + (item.enabled ? '停用' : '启用') + '</button>' +
+        (item.sourceHasExplore ? '<button class="sm" onclick="toggleExplore(\'' + esc(item.id) + '\',' + (!item.enabledExplore) + ')">' + (item.enabledExplore ? '关发现' : '开发现') + '</button>' : '') +
         '<button class="sm" onclick="openLoginModal(\'' + esc(item.id) + '\')">登录/凭据</button>' +
         '<button class="sm" onclick="openDebugModal(\'' + esc(item.id) + '\')">联调</button>' +
         '<button class="sm" onclick="openCloneModal(\'' + esc(item.id) + '\')">克隆</button>' +
@@ -929,6 +946,18 @@ async function toggleSource(id, enabled) {
       body: JSON.stringify({ enabled })
     });
     toast(enabled ? '书源已启用' : '书源已停用');
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleExplore(id, enabledExplore) {
+  try {
+    await api('/admin/api/sources/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabledExplore })
+    });
+    toast(enabledExplore ? '已开启该实例的发现/推荐' : '已关闭该实例的发现/推荐');
     refreshAll();
   } catch (e) { toast(e.message, true); }
 }
@@ -1270,6 +1299,22 @@ async function runSourceDebug() {
   }
 }
 
+function onCloneDisplayTypeChange() {
+  const item = STATE.sources.find(s => s.id === STATE.activeSourceId);
+  const origType = item ? (item.publicType != null ? item.publicType : (item.bookSourceType || 0)) : 0;
+  const dtStr = document.getElementById('clone-display-type').value;
+  const targetType = dtStr === '' ? origType : parseInt(dtStr, 10);
+  const cb = document.getElementById('clone-enabled-explore');
+  const hint = document.getElementById('clone-explore-hint');
+  if (targetType !== origType) {
+    cb.checked = false;
+    hint.textContent = '已自动关闭发现/推荐：多数综合源的发现榜单仅面向默认小说频道，避免听书/漫画实例返回重复小说推荐（若该源支持独立频道发现可手动勾选）。';
+  } else {
+    cb.checked = item ? item.enabledExplore !== false : true;
+    hint.textContent = '沿用原书源类型时默认保留发现/推荐开关。';
+  }
+}
+
 function openCloneModal(id) {
   const item = STATE.sources.find(s => s.id === id);
   if (!item) return;
@@ -1280,6 +1325,8 @@ function openCloneModal(id) {
   document.getElementById('clone-display-group').value = item.displayGroup || '';
   document.getElementById('clone-display-type').value = item.displayType != null ? String(item.displayType) : '';
   document.getElementById('clone-auth-mode').value = 'share';
+  document.getElementById('clone-enabled-explore').checked = item.enabledExplore !== false;
+  onCloneDisplayTypeChange();
   openModal('modal-clone');
 }
 
@@ -1288,11 +1335,13 @@ async function submitCloneSource() {
   const dg = document.getElementById('clone-display-group').value.trim();
   const dtStr = document.getElementById('clone-display-type').value;
   const authMode = document.getElementById('clone-auth-mode').value;
+  const enabledExplore = document.getElementById('clone-enabled-explore').checked;
   const payload = {
     displayName: dn,
     displayGroup: dg,
     shareAuth: authMode === 'share',
-    copyState: authMode === 'copy'
+    copyState: authMode === 'copy',
+    enabledExplore
   };
   if (dtStr !== '') payload.displayType = parseInt(dtStr, 10);
   try {
@@ -1323,6 +1372,7 @@ function openEditModal(id) {
   authSel.value = item.authSourceId || '';
   document.getElementById('edit-interval').value = item.minIntervalMs != null ? item.minIntervalMs : '';
   document.getElementById('edit-device').value = item.deviceId || '';
+  document.getElementById('edit-enabled-explore').checked = item.enabledExplore !== false;
   document.getElementById('edit-json').value = JSON.stringify(item.source || {}, null, 2);
   openModal('modal-edit');
 }
@@ -1340,8 +1390,10 @@ async function submitEditSource() {
   const authStr = document.getElementById('edit-auth-source').value.trim();
   const intStr = document.getElementById('edit-interval').value.trim();
   const devStr = document.getElementById('edit-device').value.trim();
+  const enabledExplore = document.getElementById('edit-enabled-explore').checked;
   const payload = {
     source: parsedSource,
+    enabledExplore,
     clearDisplayName: dnStr === '',
     clearDisplayGroup: dgStr === '',
     clearDisplayType: dtStr === '',

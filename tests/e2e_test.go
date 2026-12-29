@@ -2184,3 +2184,150 @@ func TestAudioStreamingRangeProxyAndSignedURL(t *testing.T) {
 		t.Fatalf("expected 401 on tampered kind, got %d", tRes.StatusCode)
 	}
 }
+
+func TestEnabledExploreToggleAndTypeFilteredSearch(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			tab := r.URL.Query().Get("tab")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"list": []map[string]any{{
+					"name":    "诡秘之主-" + tab,
+					"author":  "乌贼",
+					"bookUrl": "http://" + r.Host + "/book/" + tab,
+				}},
+			})
+		case "/explore":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"list": []map[string]any{{
+					"name":    "小说榜单书",
+					"author":  "作者甲",
+					"bookUrl": "http://" + r.Host + "/book/exp",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	ts, _ := newTestRelayServer(t, dataDir, 0)
+	cookie := adminLoginCookie(t, ts.URL, "test-admin-secret-token")
+
+	src := map[string]any{
+		"bookSourceUrl":  upstream.URL,
+		"bookSourceName": "综合主源",
+		"bookSourceType": 0,
+		"searchUrl":      upstream.URL + `/search?q={{key}}&tab={{source.getVariable() || 'novel'}}`,
+		"exploreUrl":     `[{"title":"热门小说","url":"` + upstream.URL + `/explore"}]`,
+		"ruleSearch":     map[string]any{"bookList": "$.list", "name": "$.name", "author": "$.author", "bookUrl": "$.bookUrl"},
+		"ruleExplore":    map[string]any{"bookList": "$.list", "name": "$.name", "author": "$.author", "bookUrl": "$.bookUrl"},
+	}
+	rawSrc, _ := json.Marshal([]any{src})
+	impResp, impBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/import", map[string]any{"text": string(rawSrc)})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("import failed: %d", impResp.StatusCode)
+	}
+	novelID := impBody["summary"].(map[string]any)["ids"].([]any)[0].(string)
+
+	// 1. 克隆听书与漫画实例，并显式关闭它们的发现/推荐
+	audioResp, audioBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/"+novelID+"/clone", map[string]any{
+		"displayName":    "听书频道",
+		"displayType":    1,
+		"shareAuth":      true,
+		"enabledExplore": false,
+	})
+	if audioResp.StatusCode != http.StatusOK {
+		t.Fatalf("clone audio failed: %d %v", audioResp.StatusCode, audioBody)
+	}
+	audioID := audioBody["source"].(map[string]any)["id"].(string)
+
+	comicResp, comicBody := adminJSON(t, ts.URL, cookie, http.MethodPost, "/admin/api/sources/"+novelID+"/clone", map[string]any{
+		"displayName":    "漫画频道",
+		"displayType":    2,
+		"shareAuth":      true,
+		"enabledExplore": false,
+	})
+	if comicResp.StatusCode != http.StatusOK {
+		t.Fatalf("clone comic failed: %d %v", comicResp.StatusCode, comicBody)
+	}
+	comicID := comicBody["source"].(map[string]any)["id"].(string)
+
+	_, _ = adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+audioID+"/state", map[string]any{"variable": "audio"})
+	_, _ = adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+comicID+"/state", map[string]any{"variable": "comic"})
+
+	// 2. /api/v1/sources 仅主实例 hasExplore=true，听书与漫画克隆均 hasExplore=false
+	srcsResp, srcsBody := getJSON(t, ts.URL+"/api/v1/sources", nil)
+	if srcsResp.StatusCode != http.StatusOK {
+		t.Fatalf("list sources failed: %d", srcsResp.StatusCode)
+	}
+	hasExploreByID := map[string]bool{}
+	for _, raw := range srcsBody["data"].([]any) {
+		m := raw.(map[string]any)
+		hasExploreByID[m["id"].(string)] = m["hasExplore"].(bool)
+	}
+	if !hasExploreByID[novelID] || hasExploreByID[audioID] || hasExploreByID[comicID] {
+		t.Fatalf("unexpected hasExplore map: %v", hasExploreByID)
+	}
+
+	// 3. 关闭发现的克隆调用 /api/v1/explore/kinds 与 /api/v1/explore 返回 403
+	kResp, _ := getJSON(t, ts.URL+"/api/v1/explore/kinds?source="+audioID, nil)
+	if kResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on disabled explore/kinds, got %d", kResp.StatusCode)
+	}
+	eResp, _ := getJSON(t, ts.URL+"/api/v1/explore?source="+comicID+"&url="+url.QueryEscape(upstream.URL+"/explore"), nil)
+	if eResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on disabled explore, got %d", eResp.StatusCode)
+	}
+
+	// 4. /api/v1/legado-source 仅对主实例下发 exploreUrl，听书/漫画薄书源 enabledExplore=false 且无 exploreUrl
+	thinRes, err := http.Get(ts.URL + "/api/v1/legado-source")
+	if err != nil {
+		t.Fatalf("legado-source failed: %v", err)
+	}
+	var thinList []map[string]any
+	_ = json.NewDecoder(thinRes.Body).Decode(&thinList)
+	_ = thinRes.Body.Close()
+	for _, item := range thinList {
+		u := item["bookSourceUrl"].(string)
+		exOn, _ := item["enabledExplore"].(bool)
+		exURL, _ := item["exploreUrl"].(string)
+		if strings.HasSuffix(u, "/"+novelID) && (!exOn || exURL == "") {
+			t.Fatalf("expected novel thin source explore enabled, got on=%v url=%q", exOn, exURL)
+		}
+		if (strings.HasSuffix(u, "/"+audioID) || strings.HasSuffix(u, "/"+comicID)) && (exOn || exURL != "") {
+			t.Fatalf("expected cloned thin source explore disabled, got %s on=%v url=%q", u, exOn, exURL)
+		}
+	}
+
+	// 5. /api/v1/search?source=all&type=audio|comic|text 按类型过滤目标源
+	sAudResp, sAudBody := getJSON(t, ts.URL+"/api/v1/search?source=all&type=audio&q=诡秘", nil)
+	if sAudResp.StatusCode != http.StatusOK {
+		t.Fatalf("type=audio search failed: %d", sAudResp.StatusCode)
+	}
+	audItems := sAudBody["data"].([]any)
+	if len(audItems) != 1 || audItems[0].(map[string]any)["name"].(string) != "诡秘之主-audio" {
+		t.Fatalf("expected only audio result, got %v", audItems)
+	}
+
+	sComResp, sComBody := getJSON(t, ts.URL+"/api/v1/search?source=all&type=comic&q=诡秘", nil)
+	if sComResp.StatusCode != http.StatusOK {
+		t.Fatalf("type=comic search failed: %d", sComResp.StatusCode)
+	}
+	comItems := sComBody["data"].([]any)
+	if len(comItems) != 1 || comItems[0].(map[string]any)["name"].(string) != "诡秘之主-comic" {
+		t.Fatalf("expected only comic result, got %v", comItems)
+	}
+
+	// 6. 通过 PATCH 重新开启漫画实例发现后可正常返回分类
+	patchResp, _ := adminJSON(t, ts.URL, cookie, http.MethodPatch, "/admin/api/sources/"+comicID, map[string]any{"enabledExplore": true})
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("re-enable explore patch failed: %d", patchResp.StatusCode)
+	}
+	kResp2, kBody2 := getJSON(t, ts.URL+"/api/v1/explore/kinds?source="+comicID, nil)
+	if kResp2.StatusCode != http.StatusOK || len(kBody2["data"].([]any)) != 1 {
+		t.Fatalf("expected re-enabled explore/kinds to succeed, got %d %v", kResp2.StatusCode, kBody2)
+	}
+}

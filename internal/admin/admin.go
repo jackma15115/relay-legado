@@ -387,33 +387,37 @@ func (h *Handler) formatManagedSource(m store.ManagedSource) map[string]any {
 			authOwnerName = owner.PublicName()
 		}
 	}
+	sourceHasExplore := strings.TrimSpace(src.ExploreURL) != "" || src.IsJSBookSource()
+	exploreOn := m.ExploreEnabled()
 	return map[string]any{
-		"id":              m.ID,
-		"enabled":         m.Enabled,
-		"displayName":     m.DisplayName,
-		"displayGroup":    m.DisplayGroup,
-		"displayType":     m.DisplayType,
-		"authSourceId":    m.AuthSourceID,
-		"authSourceName":  authOwnerName,
-		"publicName":      m.PublicName(),
-		"publicGroup":     m.PublicGroup(),
-		"publicType":      m.PublicType(),
-		"minIntervalMs":   m.MinIntervalMS,
-		"deviceId":        m.DeviceID,
-		"createdAt":       m.CreatedAt,
-		"updatedAt":       m.UpdatedAt,
-		"bookSourceName":  src.BookSourceName,
-		"bookSourceUrl":   src.BookSourceURL,
-		"bookSourceGroup": src.BookSourceGroup,
-		"bookSourceType":  src.BookSourceType,
-		"hasSearch":       strings.TrimSpace(src.SearchURL) != "" || src.IsJSBookSource(),
-		"hasExplore":      strings.TrimSpace(src.ExploreURL) != "" || src.IsJSBookSource(),
-		"isJsSource":      src.IsJSBookSource(),
-		"hasLoginUi":      strings.TrimSpace(src.LoginUI) != "",
-		"hasLoginUrl":     strings.TrimSpace(src.LoginURL) != "",
-		"loginUi":         legado.ParseLoginUI(src.LoginUI),
-		"state":           h.store.SummarizeSourceState(m.ID, src.BookSourceURL),
-		"source":          src,
+		"id":               m.ID,
+		"enabled":          m.Enabled,
+		"enabledExplore":   exploreOn,
+		"sourceHasExplore": sourceHasExplore,
+		"displayName":      m.DisplayName,
+		"displayGroup":     m.DisplayGroup,
+		"displayType":      m.DisplayType,
+		"authSourceId":     m.AuthSourceID,
+		"authSourceName":   authOwnerName,
+		"publicName":       m.PublicName(),
+		"publicGroup":      m.PublicGroup(),
+		"publicType":       m.PublicType(),
+		"minIntervalMs":    m.MinIntervalMS,
+		"deviceId":         m.DeviceID,
+		"createdAt":        m.CreatedAt,
+		"updatedAt":        m.UpdatedAt,
+		"bookSourceName":   src.BookSourceName,
+		"bookSourceUrl":    src.BookSourceURL,
+		"bookSourceGroup":  src.BookSourceGroup,
+		"bookSourceType":   src.BookSourceType,
+		"hasSearch":        strings.TrimSpace(src.SearchURL) != "" || src.IsJSBookSource(),
+		"hasExplore":       exploreOn && sourceHasExplore,
+		"isJsSource":       src.IsJSBookSource(),
+		"hasLoginUi":       strings.TrimSpace(src.LoginUI) != "",
+		"hasLoginUrl":      strings.TrimSpace(src.LoginURL) != "",
+		"loginUi":          legado.ParseLoginUI(src.LoginUI),
+		"state":            h.store.SummarizeSourceState(m.ID, src.BookSourceURL),
+		"source":           src,
 	}
 }
 
@@ -518,6 +522,7 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 	case action == "" && (r.Method == http.MethodPatch || r.Method == http.MethodPut):
 		var patch struct {
 			Enabled           *bool              `json:"enabled"`
+			EnabledExplore    *bool              `json:"enabledExplore"`
 			DisplayName       *string            `json:"displayName"`
 			ClearDisplayName  bool               `json:"clearDisplayName"`
 			DisplayGroup      *string            `json:"displayGroup"`
@@ -538,6 +543,7 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 		}
 		updated, found, err := h.store.UpdateSourceMeta(id, store.SourceMetaPatch{
 			Enabled:           patch.Enabled,
+			EnabledExplore:    patch.EnabledExplore,
 			DisplayName:       patch.DisplayName,
 			ClearDisplayName:  patch.ClearDisplayName,
 			DisplayGroup:      patch.DisplayGroup,
@@ -569,12 +575,13 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 
 	case action == "clone" && r.Method == http.MethodPost:
 		var body struct {
-			DisplayName  string `json:"displayName"`
-			DisplayGroup string `json:"displayGroup"`
-			DisplayType  *int   `json:"displayType"`
-			ShareAuth    *bool  `json:"shareAuth"`
-			CopyState    *bool  `json:"copyState"`
-			Enabled      *bool  `json:"enabled"`
+			DisplayName    string `json:"displayName"`
+			DisplayGroup   string `json:"displayGroup"`
+			DisplayType    *int   `json:"displayType"`
+			ShareAuth      *bool  `json:"shareAuth"`
+			CopyState      *bool  `json:"copyState"`
+			Enabled        *bool  `json:"enabled"`
+			EnabledExplore *bool  `json:"enabledExplore"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -594,12 +601,13 @@ func (h *Handler) apiSourceItem(w http.ResponseWriter, r *http.Request, rest str
 			shareAuth = true
 		}
 		cloned, found, err := h.store.CloneSource(id, store.CloneSourceOptions{
-			DisplayName:  body.DisplayName,
-			DisplayGroup: body.DisplayGroup,
-			DisplayType:  body.DisplayType,
-			ShareAuth:    shareAuth,
-			CopyState:    copyState,
-			Enabled:      body.Enabled,
+			DisplayName:    body.DisplayName,
+			DisplayGroup:   body.DisplayGroup,
+			DisplayType:    body.DisplayType,
+			ShareAuth:      shareAuth,
+			CopyState:      copyState,
+			Enabled:        body.Enabled,
+			EnabledExplore: body.EnabledExplore,
 		})
 		if !found {
 			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "书源不存在"})

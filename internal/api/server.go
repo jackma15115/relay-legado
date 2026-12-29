@@ -542,7 +542,7 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 		if !m.Enabled {
 			continue
 		}
-		hasExplore := strings.TrimSpace(m.Source.ExploreURL) != "" || m.Source.IsJSBookSource()
+		hasExplore := m.ExploreEnabled() && (strings.TrimSpace(m.Source.ExploreURL) != "" || m.Source.IsJSBookSource())
 		row := map[string]any{
 			"id":         m.ID,
 			"name":       m.PublicName(),
@@ -600,6 +600,10 @@ func (s *Server) handleExploreKinds(w http.ResponseWriter, r *http.Request) {
 	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
 	if code != 0 {
 		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	if !managed.ExploreEnabled() {
+		writeAPIJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "该书源已关闭发现/推荐"})
 		return
 	}
 	kinds, err := s.getExploreKindsCached(r.Context(), managed)
@@ -763,6 +767,25 @@ func (s *Server) searchOne(ctx context.Context, base string, managed store.Manag
 	return s.mapBookItems(base, managed, trimmed), got.total, got.toasts, nil
 }
 
+func parseSearchTypeFilter(raw string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all":
+		return -1, false
+	case "0", "text", "novel":
+		return legado.BookSourceTypeText, true
+	case "1", "audio":
+		return legado.BookSourceTypeAudio, true
+	case "2", "image", "comic", "manga":
+		return legado.BookSourceTypeImage, true
+	case "3", "file":
+		return legado.BookSourceTypeFile, true
+	case "4", "video":
+		return legado.BookSourceTypeVideo, true
+	default:
+		return -1, false
+	}
+}
+
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
@@ -775,6 +798,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	page := parsePageParam(r.URL.Query().Get("page"))
 	limit := parseSearchLimitParam(r.URL.Query().Get("limit"), s.Cfg.MaxSearchResults)
 	sourceParam := strings.TrimSpace(r.URL.Query().Get("source"))
+	filterType, hasTypeFilter := parseSearchTypeFilter(r.URL.Query().Get("type"))
 	base := s.resolveBaseURL(r)
 
 	if sourceParam == "" || strings.EqualFold(sourceParam, "all") {
@@ -782,6 +806,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		var targets []store.ManagedSource
 		for _, m := range allSources {
 			if m.Enabled && (strings.TrimSpace(m.Source.SearchURL) != "" || m.Source.IsJSBookSource()) {
+				if hasTypeFilter && m.PublicType() != filterType {
+					continue
+				}
 				targets = append(targets, m)
 			}
 		}
@@ -872,6 +899,10 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 	managed, code, msg := s.lookupEnabledSource(r.URL.Query().Get("source"))
 	if code != 0 {
 		writeAPIJSON(w, code, map[string]any{"ok": false, "error": msg})
+		return
+	}
+	if !managed.ExploreEnabled() {
+		writeAPIJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "该书源已关闭发现/推荐"})
 		return
 	}
 	exploreURL := strings.TrimSpace(r.URL.Query().Get("url"))
@@ -1489,7 +1520,7 @@ func (s *Server) handleLegadoSource(w http.ResponseWriter, r *http.Request) {
 			DisplayGroup: dg,
 			DisplayType:  m.DisplayType,
 		})
-		if strings.TrimSpace(m.Source.ExploreURL) != "" {
+		if m.ExploreEnabled() && strings.TrimSpace(m.Source.ExploreURL) != "" {
 			if kinds, err := s.getExploreKindsCached(r.Context(), m); err == nil && len(kinds) > 0 {
 				kindsBySource[m.ID] = kinds
 			}
